@@ -2675,6 +2675,7 @@ int a6xx_gmu_probe(struct kgsl_device *device,
 
 	adreno_dev->gmu_hub_clk_freq = freq ? freq : 150000000;
 
+	device->gmu_core.pdev = pdev;
 
 	dma_coerce_mask_and_coherent(&device->gmu_core.pdev->dev, DMA_BIT_MASK(64));
 	set_dma_ops(GMU_PDEV_DEV(device), NULL);
@@ -3099,6 +3100,8 @@ static int a6xx_first_boot(struct adreno_device *adreno_dev)
 	device->pwrscale.devfreq_enabled = true;
 
 	device->pwrctrl.last_stat_updated = ktime_get();
+
+	set_bit(ADRENO_DEVICE_FIRST_BOOT_DONE, &adreno_dev->priv);
 
 	kgsl_pwrctrl_set_state(device, KGSL_STATE_ACTIVE);
 

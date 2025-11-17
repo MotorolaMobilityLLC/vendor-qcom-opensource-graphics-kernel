@@ -18,6 +18,7 @@
 #define GEN8_3_0_NUM_PHYSICAL_SLICES	1
 #define GEN8_6_0_NUM_PHYSICAL_SLICES	2
 #define GEN8_9_0_NUM_PHYSICAL_SLICES	2
+#define GEN8_11_0_NUM_PHYSICAL_SLICES	3
 
 #define GET_SLICE_MASK(num_slices, value) FIELD_GET(GENMASK(num_slices, 0), (value))
 
@@ -200,6 +201,8 @@ struct adreno_gen8_core {
 	const struct gen8_limits_mit_cfg *limits_mit_cfg;
 	/** @clx_tbl: GPU CLX table */
 	const struct hfi_clx_table_v2_cmd *clx_tbl;
+	/** @gmu_mx_gdsc: This target has separate MX GDSC for the GMU */
+	bool gmu_mx_gdsc;
 };
 
 /**
