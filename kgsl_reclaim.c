@@ -722,7 +722,7 @@ kgsl_reclaim_shrink_scan_objects(struct shrinker *shrinker,
 
 	atomic_set(&kgsl_nr_to_reclaim, kgsl_nr_to_scan ?
 					kgsl_nr_to_scan : sc->nr_to_scan);
-	kgsl_schedule_work(&reclaim_work);
+	queue_work(kgsl_driver.lockless_workqueue, &reclaim_work);
 
 	return atomic_read(&kgsl_nr_to_reclaim);
 }
