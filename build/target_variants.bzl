@@ -3,11 +3,13 @@ targets = [
     "art",
     "canoe",
     "lahaina",
+    "malabar",
     "monaco",
     "parrot",
     "sun",
     "vienna",
     "bengal",
+    "chora",
 ]
 
 la_variants = [
