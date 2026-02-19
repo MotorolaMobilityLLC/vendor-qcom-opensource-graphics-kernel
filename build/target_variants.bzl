@@ -1,15 +1,19 @@
 targets = [
     # keep sorted
     "art",
+    "bengal",
     "canoe",
+    "chora",
     "lahaina",
     "malabar",
     "monaco",
     "parrot",
     "sun",
     "vienna",
-    "bengal",
-    "chora",
+]
+
+target_16k = [
+    "art16k",
 ]
 
 la_variants = [
@@ -28,7 +32,6 @@ gki_targets = [
     "niobe",
     "pitti",
     "sdmsteppeauto",
-    "seraph",
 ]
 
 gki_variants = [
@@ -41,13 +44,14 @@ gki_perf_targets = [
     # keep sorted
     "gen3auto",
     "pineapple",
+    "seraph",
 ]
 
 gki_perf_variants = [
     # keep sorted
     "consolidate",
     "gki",
-    "perf"
+    "perf",
 ]
 
 le_targets = [
@@ -61,10 +65,15 @@ le_variants = [
     "defconfig",
 ]
 
+def get_16k_tv():
+    tv = [(t, v) for t in target_16k for v in la_variants]
+    return tv
+
 def get_all_variants():
-    tv = [ (t, v) for t in targets for v in la_variants ]
-    tv = tv + [ (t, v) for t in gki_targets for v in gki_variants ]
-    tv = tv + [ (t, v) for t in gki_perf_targets for v in gki_perf_variants ]
-    tv = tv + [ (t, v) for t in le_targets for v in le_variants ]
+    tv = [(t, v) for t in targets for v in la_variants]
+    tv = tv + [(t, v) for t in gki_targets for v in gki_variants]
+    tv = tv + [(t, v) for t in gki_perf_targets for v in gki_perf_variants]
+    tv = tv + [(t, v) for t in le_targets for v in le_variants]
+    tv = tv + [(t, v) for t in target_16k for v in la_variants]
 
     return tv
