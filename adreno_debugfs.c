@@ -621,6 +621,239 @@ static int _preempt_level_show(void *data, u64 *val)
 
 DEFINE_DEBUGFS_ATTRIBUTE(preempt_level_fops, _preempt_level_show, _preempt_level_store, "%llu\n");
 
+static int sp_profiling_en_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->enabled;
+	return 0;
+}
+
+static int sp_profiling_en_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	if (val == sp_profiling->enabled)
+		return 0;
+
+	return adreno_power_cycle_bool(adreno_dev, &sp_profiling->enabled, val);
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_en_fops, sp_profiling_en_show, sp_profiling_en_store,
+				"%llu\n");
+
+static int sp_profiling_buf_sz_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->buf_sz_bytes;
+	return 0;
+}
+
+static int sp_profiling_buf_sz_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	/* Can only be updated when SP profiling is disabled */
+	if (sp_profiling->enabled)
+		return -EINVAL;
+
+	/*
+	 * DBGC_GBIF_DBG_BUFF_SIZE requires the buffer to be sized in 16-byte chunks.
+	 * However, in practice, it's useful to dump larger buffers. As such, use page
+	 * alignment to get a reasonably-sized buffer.
+	 */
+	val = ALIGN(val, PAGE_SIZE);
+
+	/* Limit the buffer size to prevent it from using too much global memory */
+	if (!val || val > SZ_128M)
+		return -EINVAL;
+
+	sp_profiling->buf_sz_bytes = (u32)val;
+
+	/* Make sure other CPUs can see the updated setting */
+	smp_wmb();
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_buf_sz_fops, sp_profiling_buf_sz_show,
+				sp_profiling_buf_sz_store, "0x%08llx\n");
+
+static int sp_profiling_bus_sel_a_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->bus_sel_a;
+	return 0;
+}
+
+static int sp_profiling_bus_sel_a_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	/* Can only be updated when SP profiling is disabled */
+	if (sp_profiling->enabled)
+		return -EINVAL;
+
+	sp_profiling->bus_sel_a = (u32)val;
+
+	/* Make sure other CPUs can see the updated setting */
+	smp_wmb();
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_bus_sel_a_fops, sp_profiling_bus_sel_a_show,
+				sp_profiling_bus_sel_a_store, "0x%08llx\n");
+
+static int sp_profiling_bus_sel_b_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->bus_sel_b;
+	return 0;
+}
+
+static int sp_profiling_bus_sel_b_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	/* Can only be updated when SP profiling is disabled */
+	if (sp_profiling->enabled)
+		return -EINVAL;
+
+	sp_profiling->bus_sel_b = (u32)val;
+
+	/* Make sure other CPUs can see the updated setting */
+	smp_wmb();
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_bus_sel_b_fops, sp_profiling_bus_sel_b_show,
+				sp_profiling_bus_sel_b_store, "0x%08llx\n");
+
+static int sp_profiling_bus_sel_c_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->bus_sel_c;
+	return 0;
+}
+
+static int sp_profiling_bus_sel_c_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	/* Can only be updated when SP profiling is disabled */
+	if (sp_profiling->enabled)
+		return -EINVAL;
+
+	sp_profiling->bus_sel_c = (u32)val;
+
+	/* Make sure other CPUs can see the updated setting */
+	smp_wmb();
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_bus_sel_c_fops, sp_profiling_bus_sel_c_show,
+				sp_profiling_bus_sel_c_store, "0x%08llx\n");
+
+static int sp_profiling_bus_sel_d_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	*val = (u64)sp_profiling->bus_sel_d;
+	return 0;
+}
+
+static int sp_profiling_bus_sel_d_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	/* Can only be updated when SP profiling is disabled */
+	if (sp_profiling->enabled)
+		return -EINVAL;
+
+	sp_profiling->bus_sel_d = (u32)val;
+
+	/* Make sure other CPUs can see the updated setting */
+	smp_wmb();
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(sp_profiling_bus_sel_d_fops, sp_profiling_bus_sel_d_show,
+				sp_profiling_bus_sel_d_store, "0x%08llx\n");
+
+static ssize_t sp_profiling_buf_read(struct file *file, char __user *buf, size_t len, loff_t *ppos)
+{
+	struct kgsl_device *device = (struct kgsl_device *)file->private_data;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+	ssize_t ret;
+
+	kgsl_mutex_lock(&device->mutex);
+	if ((!sp_profiling->enabled) || (IS_ERR_OR_NULL(sp_profiling->dbg_buf))) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	ret = simple_read_from_buffer(buf, len, ppos, sp_profiling->dbg_buf->hostptr,
+		sp_profiling->dbg_buf->size);
+
+unlock:
+	kgsl_mutex_unlock(&device->mutex);
+	return ret;
+}
+
+static const struct file_operations sp_profiling_buf_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = sp_profiling_buf_read,
+	.llseek = noop_llseek,
+};
+
+static void init_sp_profiling_config(struct adreno_device *adreno_dev)
+{
+	struct adreno_sp_profiling *sp_profiling = &adreno_dev->sp_profiling;
+
+	sp_profiling->enabled = false;
+	sp_profiling->active = false;
+	sp_profiling->buf_sz_bytes = SZ_16M;
+	sp_profiling->bus_sel_a = 0x00a60077;
+	sp_profiling->bus_sel_b = 0x00a60077;
+	sp_profiling->bus_sel_c = 0x00a60077;
+	sp_profiling->bus_sel_d = 0x00a60077;
+	sp_profiling->dbg_buf = NULL;
+}
+
 static int _warmboot_show(void *data, u64 *val)
 {
 	struct adreno_device *adreno_dev = data;
@@ -649,6 +882,150 @@ static int _warmboot_store(void *data, u64 val)
 }
 
 DEFINE_DEBUGFS_ATTRIBUTE(warmboot_fops, _warmboot_show, _warmboot_store, "%llu\n");
+
+static ssize_t gmu_proto_buf_read(struct file *file, char __user *buf, size_t len, loff_t *ppos)
+{
+	struct kgsl_device *device = (struct kgsl_device *)file->private_data;
+	struct gmu_core_device *gmu = &device->gmu_core;
+	struct kgsl_memdesc *md = READ_ONCE(gmu->pwr_proto_trace.md);
+	void *hostptr = NULL;
+
+	if (IS_ERR_OR_NULL(md))
+		return -EINVAL;
+
+	hostptr = READ_ONCE(md->hostptr);
+
+	if (!hostptr)
+		return -EINVAL;
+
+	/* We do not need a synchronization/device mutex here since resizing is not allowed */
+	return simple_read_from_buffer(buf, len, ppos, hostptr, md->size);
+}
+
+static const struct file_operations gmu_pwr_proto_trace_buf_out_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = gmu_proto_buf_read,
+	.llseek = noop_llseek,
+};
+
+static ssize_t gmu_pwr_limits_buf_read(struct file *file, char __user *buf, size_t len,
+					loff_t *ppos)
+{
+	struct kgsl_device *device = (struct kgsl_device *)file->private_data;
+	struct gmu_core_device *gmu = &device->gmu_core;
+	struct kgsl_memdesc *md = READ_ONCE(gmu->pwr_limits_trace.md);
+	void *hostptr = NULL;
+
+	if (IS_ERR_OR_NULL(md))
+		return -EINVAL;
+
+	hostptr = READ_ONCE(md->hostptr);
+
+	if (!hostptr)
+		return -EINVAL;
+
+	/* We do not need a synchronization/device mutex here since resizing is not allowed */
+	return simple_read_from_buffer(buf, len, ppos, hostptr, md->size);
+}
+
+static const struct file_operations gmu_pwr_limits_trace_buf_out_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.read = gmu_pwr_limits_buf_read,
+	.llseek = noop_llseek,
+};
+
+static int _gmu_pwr_proto_trace_buf_size_show(void *data, u64 *val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gmu_core_device *gmu = &device->gmu_core;
+
+	*val = ((u64)gmu->gmu_pwr_proto_trace_buf_size / SZ_1M);
+	return 0;
+}
+
+static int _gmu_pwr_proto_trace_buf_size_store(void *data, u64 val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gmu_core_device *gmu = &device->gmu_core;
+
+	/* Do not overwrite a value once buffer is allocated */
+	if (gmu->gmu_pwr_proto_trace_buf_size)
+		return 0;
+
+	if (val > (SZ_256M / SZ_1M)) {
+		dev_err_ratelimited(device->dev, "Max allocation allowed is 256MB\n");
+		return 0;
+	}
+
+	return adreno_power_cycle_u32(adreno_dev, &gmu->gmu_pwr_proto_trace_buf_size,
+			(val * SZ_1M));
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(gmu_pwr_proto_trace_buf_size_fops, _gmu_pwr_proto_trace_buf_size_show,
+				_gmu_pwr_proto_trace_buf_size_store, "%llu\n");
+
+static int _gmu_pwr_limits_trace_buf_size_show(void *data, u64 *val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gmu_core_device *gmu = &device->gmu_core;
+
+	*val = ((u64)gmu->gmu_pwr_limits_trace_buf_size / SZ_1M);
+	return 0;
+}
+
+static int _gmu_pwr_limits_trace_buf_size_store(void *data, u64 val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gmu_core_device *gmu = &device->gmu_core;
+
+	/* Do not overwrite a value once buffer is allocated */
+	if (gmu->gmu_pwr_limits_trace_buf_size)
+		return 0;
+
+	if (val > (SZ_256M / SZ_1M)) {
+		dev_err(device->dev, "Max allocation allowed is 256MB\n");
+		return 0;
+	}
+
+	return adreno_power_cycle_u32(adreno_dev, &gmu->gmu_pwr_limits_trace_buf_size,
+			(val * SZ_1M));
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(gmu_pwr_limits_trace_buf_size_fops, _gmu_pwr_limits_trace_buf_size_show,
+				_gmu_pwr_limits_trace_buf_size_store, "%llu\n");
+
+static int _gmu_pwr_trace_trigger_get(void *data, u64 *val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	const struct gmu_dev_ops *ops = GMU_DEVICE_OPS(device);
+
+	if (ops && ops->gmu_pwr_trace_trigger_get)
+		*val = ops->gmu_pwr_trace_trigger_get(device);
+
+	return 0;
+}
+
+static int _gmu_pwr_trace_trigger_set(void *data, u64 val)
+{
+	struct adreno_device *adreno_dev = data;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	const struct gmu_dev_ops *ops = GMU_DEVICE_OPS(device);
+
+	if (ops && ops->gmu_pwr_trace_trigger_set)
+		return ops->gmu_pwr_trace_trigger_set(device, (u32)val);
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(gmu_pwr_trace_trigger_fops, _gmu_pwr_trace_trigger_get,
+				_gmu_pwr_trace_trigger_set, "0x%08llx\n");
 
 static int _ifpc_hyst_store(void *data, u64 val)
 {
@@ -876,6 +1253,88 @@ static int _host_based_dcvs_store(void *data, u64 val)
 DEFINE_DEBUGFS_ATTRIBUTE(host_based_dcvs_fops, _host_based_dcvs_show,
 				_host_based_dcvs_store, "%llu\n");
 
+static int _gpu_voltage_show(struct seq_file *s, void *unused)
+{
+	struct kgsl_device *device = s->private;
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	int i;
+
+	for (i = 0; i < pwr->num_pwrlevels; i++)
+		seq_printf(s, "pwrlevel %d: voltage %u\n", i,
+			pwr->pwrlevels[i].voltage_level);
+
+	return 0;
+}
+
+static int _gpu_voltage_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, _gpu_voltage_show, inode->i_private);
+}
+
+static ssize_t _gpu_voltage_write(struct file *file, const char __user *user_buf,
+		size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct kgsl_device *device = s->private;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	u32 pwrlevel, voltage_level;
+	int ret, i;
+	char buf[32];
+
+	if (!adreno_is_gen8(adreno_dev))
+		return -EINVAL;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+
+	if (copy_from_user(buf, user_buf, count))
+		return -EFAULT;
+
+	buf[count] = 0;
+
+	ret = sscanf(buf, "%u %u", &pwrlevel, &voltage_level);
+	if (ret != 2)
+		return -EINVAL;
+
+	if (pwrlevel >= pwr->num_pwrlevels)
+		return -EINVAL;
+
+	/* Clamp voltage_level to supported range of gpu frequency */
+	if (voltage_level > pwr->pwrlevels[0].voltage_level)
+		voltage_level = pwr->pwrlevels[0].voltage_level;
+	else if (voltage_level < pwr->pwrlevels[pwr->num_pwrlevels - 1].voltage_level)
+		voltage_level = pwr->pwrlevels[pwr->num_pwrlevels - 1].voltage_level;
+	else {
+		/*
+		 * Find the first existing voltage_level level that is greater than or
+		 * equal to the requested voltage_level.
+		 */
+		for (i = pwr->num_pwrlevels - 1; i >= 0; i--) {
+			if (voltage_level <= pwr->pwrlevels[i].voltage_level) {
+				voltage_level = pwr->pwrlevels[i].voltage_level;
+				break;
+			}
+		}
+	}
+
+	kgsl_mutex_lock(&device->mutex);
+	pwr->pwrlevels[pwrlevel].voltage_level = voltage_level;
+	pwr->update_dcvs_table = true;
+	gmu_core_mark_for_coldboot(device);
+	kgsl_mutex_unlock(&device->mutex);
+	return count;
+}
+
+static const struct file_operations gpu_voltage_fops = {
+	.owner = THIS_MODULE,
+	.open = _gpu_voltage_open,
+	.read = seq_read,
+	.write = _gpu_voltage_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void adreno_debugfs_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -948,6 +1407,25 @@ void adreno_debugfs_init(struct adreno_device *adreno_dev)
 			device, &skipsaverestore_fops);
 	}
 
+	init_sp_profiling_config(adreno_dev);
+	adreno_dev->sp_profiling_dir = debugfs_create_dir("sp_profiling", device->d_debugfs);
+	if (!IS_ERR_OR_NULL(adreno_dev->sp_profiling_dir)) {
+		debugfs_create_file("enable", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_en_fops);
+		debugfs_create_file("buf_sz_bytes", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_buf_sz_fops);
+		debugfs_create_file("bus_sel_a", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_bus_sel_a_fops);
+		debugfs_create_file("bus_sel_b", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_bus_sel_b_fops);
+		debugfs_create_file("bus_sel_c", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_bus_sel_c_fops);
+		debugfs_create_file("bus_sel_d", 0644, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_bus_sel_d_fops);
+		debugfs_create_file("dbg_buf", 0444, adreno_dev->sp_profiling_dir, device,
+			&sp_profiling_buf_fops);
+	}
+
 	device->gmu_core.gmu_debugfs_dir = debugfs_create_dir("gmu", device->d_debugfs);
 	if (!IS_ERR_OR_NULL(device->gmu_core.gmu_debugfs_dir)) {
 		debugfs_create_file("gmuclk", 0444, device->gmu_core.gmu_debugfs_dir, device,
@@ -960,9 +1438,26 @@ void adreno_debugfs_init(struct adreno_device *adreno_dev)
 			&_max_pwrlevel_fops);
 		debugfs_create_file("gmu_available_frequencies", 0444,
 			device->gmu_core.gmu_debugfs_dir, device, &gmu_available_frequencies_fops);
+		debugfs_create_file("gmu_pwr_proto_trace_buf_size", 0644,
+			device->gmu_core.gmu_debugfs_dir, device,
+			&gmu_pwr_proto_trace_buf_size_fops);
+		debugfs_create_file("gmu_pwr_proto_trace_buf_out", 0444,
+			device->gmu_core.gmu_debugfs_dir, device,
+			&gmu_pwr_proto_trace_buf_out_fops);
+		debugfs_create_file("gmu_pwr_limits_trace_buf_size", 0644,
+			device->gmu_core.gmu_debugfs_dir, device,
+			&gmu_pwr_limits_trace_buf_size_fops);
+		debugfs_create_file("gmu_pwr_limits_trace_buf_out", 0444,
+			device->gmu_core.gmu_debugfs_dir, device,
+			&gmu_pwr_limits_trace_buf_out_fops);
+		debugfs_create_file("gmu_pwr_trace_trigger", 0644, device->gmu_core.gmu_debugfs_dir,
+			device, &gmu_pwr_trace_trigger_fops);
 	}
 
 	if (ADRENO_FEATURE(adreno_dev, ADRENO_GMU_BASED_DCVS))
 		debugfs_create_file("host_based_dcvs", 0644, device->d_debugfs,
 				device, &host_based_dcvs_fops);
+
+	debugfs_create_file("gpu_voltage", 0644, device->d_debugfs,
+			device, &gpu_voltage_fops);
 }
