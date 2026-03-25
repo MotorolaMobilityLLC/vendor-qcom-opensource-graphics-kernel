@@ -728,9 +728,7 @@ static void adreno_hwsched_issuecmds(struct adreno_device *adreno_dev)
 	spin_unlock(&device->submit_lock);
 
 	/* If the dispatcher is busy then schedule the work for later */
-	// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-	if (!rt_mutex_trylock(&hwsched->mutex)) {
-	// END IKSWW-64286
+	if (!mutex_trylock(&hwsched->mutex)) {
 		_decrement_submit_now(device);
 		goto done;
 	}
@@ -745,9 +743,7 @@ static void adreno_hwsched_issuecmds(struct adreno_device *adreno_dev)
 		mutex_unlock(&device->mutex);
 	}
 
-	// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-	rt_mutex_unlock(&hwsched->mutex);
-	// END IKSWW-64286
+	mutex_unlock(&hwsched->mutex);
 	_decrement_submit_now(device);
 	return;
 
@@ -1928,14 +1924,10 @@ static void adreno_hwsched_work(struct kthread_work *work)
 			struct adreno_device, hwsched);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-	rt_mutex_lock(&hwsched->mutex);
-	// END IKSWW-64286
+	mutex_lock(&hwsched->mutex);
 
 	if (adreno_hwsched_do_fault(adreno_dev)) {
-		// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-		rt_mutex_unlock(&hwsched->mutex);
-		// END IKSWW-64286
+		mutex_unlock(&hwsched->mutex);
 		return;
 	}
 
@@ -1959,9 +1951,8 @@ static void adreno_hwsched_work(struct kthread_work *work)
 		kgsl_start_idle_timer(device);
 		mutex_unlock(&device->mutex);
 	}
-	// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-	rt_mutex_unlock(&hwsched->mutex);
-	// END IKSWW-64286
+
+	mutex_unlock(&hwsched->mutex);
 }
 
 void adreno_hwsched_fault(struct adreno_device *adreno_dev,
@@ -2071,9 +2062,7 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 		return PTR_ERR(hwsched->worker);
 	}
 
-	// BEGIN Motorola, fuyj9, 21/10/2025, IKSWW-64286
-	rt_mutex_init(&hwsched->mutex);
-	// END IKSWW-64286
+	mutex_init(&hwsched->mutex);
 
 	kthread_init_work(&hwsched->work, adreno_hwsched_work);
 
