@@ -518,9 +518,9 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	int ret;
 	struct submission_info info = {0};
 
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 	if (adreno_gpu_halt(adreno_dev) != 0) {
-		kgsl_mutex_unlock(&device->mutex);
+		mutex_unlock(&device->mutex);
 		return -EBUSY;
 	}
 
@@ -536,7 +536,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 		if (ret) {
 			dispatcher->inflight--;
 			dispatch_q->inflight--;
-			kgsl_mutex_unlock(&device->mutex);
+			mutex_unlock(&device->mutex);
 			return ret;
 		}
 
@@ -587,7 +587,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 
 		process_rt_bus_hint(device, false);
 
-		kgsl_mutex_unlock(&device->mutex);
+		mutex_unlock(&device->mutex);
 
 		/*
 		 * Don't log a message in case of:
@@ -637,7 +637,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	log_kgsl_cmdbatch_submitted_event(context->id, drawobj->timestamp,
 		context->priority, drawobj->flags);
 
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 
 	cmdobj->submit_ticks = time.ticks;
 
@@ -889,11 +889,11 @@ static void _dispatcher_update_timers(struct adreno_device *adreno_dev)
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 
 	/* Kick the idle timer */
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 	kgsl_pwrscale_update(device);
 	process_rt_bus_hint(device, false);
 	kgsl_start_idle_timer(device);
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 
 	/* Check to see if we need to update the command timer */
 	if (adreno_in_preempt_state(adreno_dev, ADRENO_PREEMPT_NONE)) {
@@ -1512,10 +1512,10 @@ static void remove_invalidated_cmdobjs(struct kgsl_device *device,
 		if (kgsl_context_is_bad(drawobj->context)) {
 			replay[i] = NULL;
 
-			kgsl_mutex_lock(&device->mutex);
+			mutex_lock(&device->mutex);
 			kgsl_cancel_events_timestamp(device,
 				&drawobj->context->events, drawobj->timestamp);
-			kgsl_mutex_unlock(&device->mutex);
+			mutex_unlock(&device->mutex);
 
 			kgsl_drawobj_destroy(drawobj);
 		}
@@ -1952,14 +1952,14 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 	if (fault == 0)
 		return 0;
 
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 
 	/*
 	 * In the very unlikely case that the power is off, do nothing - the
 	 * state will be reset on power up and everybody will be happy
 	 */
 	if (!kgsl_state_is_awake(device)) {
-		kgsl_mutex_unlock(&device->mutex);
+		mutex_unlock(&device->mutex);
 		return 0;
 	}
 
@@ -1987,7 +1987,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 
 		adreno_readreg(adreno_dev, ADRENO_REG_RBBM_STATUS3, &val);
 		if (val & BIT(24)) {
-			kgsl_mutex_unlock(&device->mutex);
+			mutex_unlock(&device->mutex);
 			dev_err(device->dev,
 				"SMMU is stalled without a pagefault\n");
 			return -EBUSY;
@@ -2096,7 +2096,7 @@ static int dispatcher_do_fault(struct adreno_device *adreno_dev)
 
 	ret = adreno_reset(device, fault);
 
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 
 	/* If adreno_reset() fails then what hope do we have for the future? */
 	BUG_ON(ret);
@@ -2353,7 +2353,7 @@ static void _dispatcher_power_down(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
 
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 
 	if (test_and_clear_bit(ADRENO_DISPATCHER_ACTIVE, &dispatcher->priv))
 		complete_all(&dispatcher->idle_gate);
@@ -2366,7 +2366,7 @@ static void _dispatcher_power_down(struct adreno_device *adreno_dev)
 		clear_bit(ADRENO_DISPATCHER_POWER, &dispatcher->priv);
 	}
 
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 }
 
 static void adreno_dispatcher_work(struct kthread_work *work)
@@ -2851,7 +2851,7 @@ int adreno_dispatcher_idle(struct adreno_device *adreno_dev)
 
 	adreno_get_gpu_halt(adreno_dev);
 
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 
 	/*
 	 * Flush the worker to make sure all executing
@@ -2871,7 +2871,7 @@ int adreno_dispatcher_idle(struct adreno_device *adreno_dev)
 		ret = 0;
 	}
 
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 	adreno_put_gpu_halt(adreno_dev);
 	/*
 	 * requeue dispatcher work to resubmit pending commands

@@ -55,7 +55,7 @@ static void a6xx_rgmu_active_count_put(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	if (WARN_ON(!kgsl_mutex_is_locked(&device->mutex)))
+	if (WARN_ON(!mutex_is_locked(&device->mutex)))
 		return;
 
 	if (WARN(atomic_read(&device->active_cnt) == 0,
@@ -830,7 +830,7 @@ static void rgmu_idle_check(struct work_struct *work)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	int ret;
 
-	kgsl_mutex_lock(&device->mutex);
+	mutex_lock(&device->mutex);
 
 	if (test_bit(GMU_DISABLE_SLUMBER, &device->gmu_core.flags))
 		goto done;
@@ -860,7 +860,7 @@ static void rgmu_idle_check(struct work_struct *work)
 	}
 
 done:
-	kgsl_mutex_unlock(&device->mutex);
+	mutex_unlock(&device->mutex);
 }
 
 static void rgmu_idle_timer(struct timer_list *t)
@@ -1133,7 +1133,7 @@ static int a6xx_rgmu_active_count_get(struct adreno_device *adreno_dev)
 	struct a6xx_rgmu_device *rgmu = to_a6xx_rgmu(adreno_dev);
 	int ret = 0;
 
-	if (WARN_ON(!kgsl_mutex_is_locked(&device->mutex)))
+	if (WARN_ON(!mutex_is_locked(&device->mutex)))
 		return -EINVAL;
 
 	if (test_bit(RGMU_PRIV_PM_SUSPEND, &rgmu->flags))
