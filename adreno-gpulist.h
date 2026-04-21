@@ -4560,7 +4560,7 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_14_0 = {
 	},
 	.aqefw_name = "gen81100_aqe.fw",
 	.sqefw_name = "gen81100_sqe.fw",
-	.gmufw_name = "gen81400_gmu.bin",
+	.gmufw_name = "gen81100_gmu.bin",
 	.zap_name = "gen81100_zap.mbn",
 	.ao_hwcg = gen8_2_0_ao_hwcg_regs,
 	.ao_hwcg_count = ARRAY_SIZE(gen8_2_0_ao_hwcg_regs),
