@@ -9,6 +9,10 @@
 
 #include <linux/version.h>
 
+#ifndef __CHAR_BIT__
+#define __CHAR_BIT__ 8
+#endif
+
 #define KGSL_DRIVER "kgsl_driver"
 #define KGSL_ADRENO_DEVICE "kgsl_adreno_device"
 #define KGSL_A6XX_DEVICE "kgsl_a6xx_device"
@@ -156,17 +160,6 @@ int kgsl_regulator_set_voltage(struct device *dev,
  */
 int kgsl_clk_set_rate(struct clk_bulk_data *clks, int num_clks,
 		const char *id, unsigned long rate);
-
-/**
- * kgsl_clk_get_rate - Get current clock rate in Hz of given clock
- * @clks: Pointer to an array of bulk clk data
- * @count: Number of entries in the array
- * @id: Name of the clock to search for
- *
- * Return: clock rate of the given clock
- */
-unsigned long kgsl_clk_get_rate(struct clk_bulk_data *clks, int num_clks,
-		const char *id);
 
 /**
  * kgsl_scm_gpu_init_regs - Load secure registers through tz

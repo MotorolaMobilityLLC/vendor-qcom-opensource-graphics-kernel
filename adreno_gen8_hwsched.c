@@ -22,7 +22,7 @@ static void _wakeup_hw_fence_waiters(struct adreno_device *adreno_dev, u32 fault
 	struct adreno_hwsched_hw_fence *hwf = &adreno_dev->hwsched.hw_fence;
 	bool lock = !in_interrupt();
 
-	if (!gmu_core_is_hw_fencing_enabled(KGSL_DEVICE(adreno_dev)))
+	if (!gmu_core_is_gmu_fencing_enabled(KGSL_DEVICE(adreno_dev)))
 		return;
 
 	/*
@@ -200,7 +200,7 @@ void gen8_hwsched_soccp_vote(struct adreno_device *adreno_dev, bool pwr_on)
 	adreno_hwsched_log_remove_pending_hw_fences(adreno_dev, gmu_pdev_dev);
 	gmu_core_mark_for_coldboot(KGSL_DEVICE(adreno_dev));
 
-	adreno_hwsched_deregister_hw_fence(adreno_dev);
+	adreno_hwsched_disable_gmu_fencing(adreno_dev, true, true);
 }
 
 static void gen8_hwsched_gmu_suspend(struct adreno_device *adreno_dev, bool force)
@@ -230,16 +230,23 @@ static void gen8_hwsched_set_ctxt_record_vrb(struct adreno_device *adreno_dev)
 static void _enable_malu_submissions(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	const struct adreno_gen8_core *gen8_core = to_gen8_core(adreno_dev);
 
-	if (!gen8_core->malu)
+	if (!adreno_dev->malu_enabled)
 		return;
 
 	/* Make sure GMU FW also supports mALU */
-	if (gen8_hwsched_hfi_get_value(adreno_dev, HFI_VALUE_MALU, 0) == 1)
-		set_bit(ADRENO_DEVICE_ALLOW_MALU_WORKLOAD, &adreno_dev->priv);
-	else
+	if (gen8_hwsched_hfi_get_value(adreno_dev, HFI_VALUE_MALU, 0) != 1) {
 		dev_err_once(GMU_PDEV_DEV(device), "FW doesn't support mALU\n");
+		adreno_dev->malu_enabled = false;
+		return;
+	}
+
+	if (!gmu_core_capabilities_enabled(&KGSL_DEVICE(adreno_dev)->gmu_core.platform_caps,
+		FAC_POWER_CONTROL_WA)) {
+		dev_err_once(GMU_PDEV_DEV(device), "FW doesn't have mALU WA\n");
+		adreno_dev->malu_enabled = false;
+		return;
+	}
 }
 
 static void gen8_hwsched_init_spel_config(struct adreno_device *adreno_dev)
@@ -339,10 +346,6 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto clks_gdsc_off;
 
-	ret = gen8_gmu_trigger_mx_voltage_change(adreno_dev);
-	if (ret)
-		goto clks_gdsc_off;
-
 	gen8_get_gpu_slice_info(adreno_dev);
 
 	/*
@@ -392,7 +395,7 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 
 	/* This is the minimum GMU FW HFI version required to enable hw fences */
 	if (GMU_VER_MINOR(device->gmu_core.ver.hfi) >= 7)
-		adreno_hwsched_register_hw_fence(adreno_dev);
+		adreno_hwsched_enable_gmu_fencing(adreno_dev);
 
 	/* From this GMU FW all RBBM interrupts are handled at GMU */
 	if (device->gmu_core.ver.core >= GMU_VERSION(5, 01, 06))
@@ -789,7 +792,7 @@ static int gen8_gmu_warmboot_init(struct adreno_device *adreno_dev)
 
 	if (IS_ERR_OR_NULL(gmu->gmu_init_scratch)) {
 		gmu->gmu_init_scratch = gmu_core_reserve_kernel_block(device, 0,
-				SZ_4K, GMU_CACHE, 0);
+				SZ_8K, GMU_CACHE, 0);
 		ret = PTR_ERR_OR_ZERO(gmu->gmu_init_scratch);
 		if (ret)
 			return ret;
@@ -1080,7 +1083,7 @@ static int check_inflight_hw_fences(struct adreno_device *adreno_dev)
 	struct kgsl_context *context;
 	int id, ret = 0;
 
-	if (!gmu_core_is_hw_fencing_enabled(device))
+	if (!gmu_core_is_gmu_fencing_enabled(device))
 		return 0;
 
 	read_lock(&device->context_lock);
@@ -1106,7 +1109,6 @@ static int gen8_hwsched_power_off(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 	int ret = 0;
-	bool drain_cpu = false;
 
 	if (!test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
 		return 0;
@@ -1131,14 +1133,12 @@ static int gen8_hwsched_power_off(struct adreno_device *adreno_dev)
 no_gx_power:
 	kgsl_pwrctrl_irq(device, false);
 
-	/* Make sure GMU has sent all hardware fences to TxQueue */
-	if (check_inflight_hw_fences(adreno_dev))
-		drain_cpu = true;
-
 	gen8_hwsched_gmu_power_off(adreno_dev);
 
-	/* Now that we are sure that GMU is powered off, drain pending fences */
-	if (drain_cpu)
+	/*
+	 * Check if GMU has sent all hw fences to TxQueue and drain any un-sent hw fences via cpu
+	 */
+	if (check_inflight_hw_fences(adreno_dev))
 		drain_hw_fences_cpu(adreno_dev);
 
 	adreno_hwsched_unregister_contexts(adreno_dev);
@@ -1166,7 +1166,7 @@ static void check_hw_fence_unack_count(struct adreno_device *adreno_dev)
 	struct adreno_hwsched_hw_fence *hwf = &adreno_dev->hwsched.hw_fence;
 	u32 unack_count;
 
-	if (!gmu_core_is_hw_fencing_enabled(device))
+	if (!gmu_core_is_gmu_fencing_enabled(device))
 		return;
 
 	gen8_hwsched_process_msgq(adreno_dev);
@@ -2253,7 +2253,8 @@ int gen8_hwsched_probe(struct platform_device *pdev,
 
 	kgsl_mmu_set_feature(device, KGSL_MMU_PAGEFAULT_TERMINATE);
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_HW_FENCE))
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_HW_FENCE) ||
+		ADRENO_FEATURE(adreno_dev, ADRENO_SYNX))
 		device->max_syncobj_hw_fence_count = min_t(u32, HFI_SYNCOBJ_HW_FENCE_MAX,
 			MAX_SYNCOBJ_QUERY_BITS);
 

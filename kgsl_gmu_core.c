@@ -506,11 +506,11 @@ int gmu_core_get_attrs(u32 flags)
 	return attrs;
 }
 
-int gmu_core_import_buffer(struct kgsl_device *device, struct hfi_mem_alloc_entry *entry)
+int gmu_core_import_buffer(struct kgsl_device *device, struct hfi_mem_alloc_entry *entry,
+	u32 vma_id)
 {
 	struct hfi_mem_alloc_desc *desc = &entry->desc;
 	u32 attrs = gmu_core_get_attrs(desc->flags);
-	u32 vma_id = (desc->flags & HFI_MEMFLAG_GMU_CACHEABLE) ? GMU_CACHE : GMU_NONCACHED_KERNEL;
 
 	/*
 	 * GMU Tx/Rx queues are mapped as I/O-coherent on both SOCCP and CPU,
@@ -875,6 +875,20 @@ static void _gmu_trace_dcvs_pwrstats(struct kgsl_device *device, struct gmu_trac
 	spin_unlock(&pwr->stats_lock);
 }
 
+static void _gmu_trace_pwr_constraint(struct kgsl_device *device,
+		struct gmu_trace_packet *pkt)
+{
+	struct trace_pwr_constraint data = {};
+	u32 pkt_words = TRACE_PKT_GET_SIZE(pkt->hdr);
+	u32 hdr_words = offsetof(struct gmu_trace_packet, payload) >> 2;
+	u32 payload_words = pkt_words - hdr_words - 1;
+	u32 payload_bytes = payload_words * sizeof(u32);
+
+	memcpy(&data, pkt->payload, min_t(u32, payload_bytes, sizeof(data)));
+	trace_kgsl_constraint(device, data.type, data.value,
+		data.status, pkt->ticks, data.owner_ctx_id);
+}
+
 static void stream_trace_data(struct kgsl_device *device, struct gmu_trace_packet *pkt)
 {
 	switch (pkt->trace_id) {
@@ -922,16 +936,19 @@ static void stream_trace_data(struct kgsl_device *device, struct gmu_trace_packe
 		break;
 		}
 	case GMU_TRACE_PWR_CONSTRAINT: {
-		struct trace_pwr_constraint *data =
-			(struct trace_pwr_constraint *)pkt->payload;
-
-		trace_kgsl_constraint(device, data->type, data->value, data->status, pkt->ticks);
+		_gmu_trace_pwr_constraint(device, pkt);
 		break;
 		}
 	case GMU_TRACE_DCVS_PROFILE: {
 		struct trace_dcvs_profile *data =
 				(struct trace_dcvs_profile *)pkt->payload;
 		trace_adreno_gpu_dcvs_profile(data, pkt->ticks);
+		break;
+		}
+	case GMU_TRACE_PREEMPT_INFO: {
+		struct trace_preempt_info *data =
+			(struct trace_preempt_info *)pkt->payload;
+		trace_adreno_gpu_preempt_info(data, pkt->ticks);
 		break;
 		}
 	default: {
@@ -1529,4 +1546,10 @@ int gmu_core_hwsched_memory_init(struct kgsl_device *device)
 bool gmu_core_is_hw_fencing_enabled(struct kgsl_device *device)
 {
 	return test_bit(GMU_HWSCHED_HW_FENCE, &device->gmu_core.flags);
+}
+
+bool gmu_core_is_gmu_fencing_enabled(struct kgsl_device *device)
+{
+	return test_bit(GMU_HWSCHED_HW_FENCE, &device->gmu_core.flags) ||
+	test_bit(GMU_HWSCHED_SYNX, &device->gmu_core.flags);
 }

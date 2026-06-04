@@ -721,6 +721,19 @@ static void adreno_build_opp_table(struct device *dev, struct kgsl_pwrctrl *pwr)
 		dev_pm_opp_add(dev, pwr->pwrlevels[i].gpu_freq, 0);
 }
 
+static void adreno_of_get_acd_avg_data(struct adreno_device *adreno_dev,
+		struct device_node *node, u32 *acd_avg_data, size_t size, bool *en_flag)
+{
+	if (!adreno_is_acd_avg_feature_set(adreno_dev))
+		return;
+
+	if (of_property_read_u32_array(node, "qcom,acd-avg-data", acd_avg_data, size))
+		return;
+
+	*en_flag = true;
+	adreno_dev->acd_avg_enabled = true;
+}
+
 static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 		struct device_node *node)
 {
@@ -786,6 +799,9 @@ static int adreno_of_parse_pwrlevels(struct adreno_device *adreno_dev,
 
 		of_property_read_u32(child, "qcom,acd-level",
 			&level->acd_level);
+
+		adreno_of_get_acd_avg_data(adreno_dev, child, level->acd_avg_data,
+			ARRAY_SIZE(level->acd_avg_data), &level->acd_avg_level_enable);
 
 		of_property_read_u32(child, "qcom,cx-level",
 			&level->cx_level);
@@ -872,6 +888,10 @@ static int adreno_of_get_legacy_pwrlevels(struct adreno_device *adreno_dev,
 	if (!ret) {
 		adreno_of_get_initial_pwrlevels(&device->pwrctrl, parent);
 		adreno_of_get_limits(adreno_dev, parent);
+		adreno_of_get_acd_avg_data(adreno_dev, parent,
+			device->pwrctrl.acd_avg_global_data,
+			ARRAY_SIZE(device->pwrctrl.acd_avg_global_data),
+			&device->pwrctrl.acd_avg_global_override);
 	}
 
 	of_node_put(node);
@@ -939,6 +959,11 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 			 */
 			adreno_of_get_limits(adreno_dev, parent);
 			adreno_of_get_limits(adreno_dev, child);
+
+			adreno_of_get_acd_avg_data(adreno_dev, child,
+				device->pwrctrl.acd_avg_global_data,
+				ARRAY_SIZE(device->pwrctrl.acd_avg_global_data),
+				&device->pwrctrl.acd_avg_global_override);
 
 			of_node_put(child);
 			return 0;
@@ -1221,8 +1246,7 @@ static int adreno_probe_llcc(struct adreno_device *adreno_dev,
 	} else
 		adreno_dev->gpuhtw_llc_slice_enable = true;
 
-#if ((KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE) && \
-		(KERNEL_VERSION(6, 2, 0) > LINUX_VERSION_CODE))
+#ifdef LLCC_GPUMV
 	if (adreno_is_a621(adreno_dev)) {
 		/* Get the system cache slice descriptor for GPU MV grid buffer */
 		adreno_dev->gpumv_llc_slice = llcc_slice_getd(LLCC_GPUMV);
@@ -1239,8 +1263,11 @@ static int adreno_probe_llcc(struct adreno_device *adreno_dev,
 		} else {
 			adreno_dev->gpumv_llc_slice_enable = true;
 		}
-	} else if (adreno_is_gen8_8_0(adreno_dev)) {
+	}
+#endif
+
 #ifdef LLCC_GPU_LAYERS
+	if (adreno_is_gen8_8_0(adreno_dev)) {
 		adreno_dev->gpulayers_llc_slice = llcc_slice_getd(LLCC_GPU_LAYERS);
 		ret = PTR_ERR_OR_ZERO(adreno_dev->gpulayers_llc_slice);
 		if (ret) {
@@ -1252,13 +1279,11 @@ static int adreno_probe_llcc(struct adreno_device *adreno_dev,
 			if (ret != -ENOENT)
 				dev_warn(&pdev->dev,
 					"Unable to get GPU_LAYERS buffer slice: %d\n", ret);
-			} else {
-				adreno_dev->gpulayers_llc_slice_enable = true;
-			}
-#endif
+		} else {
+			adreno_dev->gpulayers_llc_slice_enable = true;
+		}
 	}
 #endif
-
 	return 0;
 }
 #else
@@ -2659,6 +2684,8 @@ static int adreno_prop_u32(struct kgsl_device *device,
 		val = adreno_dev->viz_flush_draw_count;
 	else if (param->type == KGSL_PROP_VIZ_FLUSH_PRIM_COUNT)
 		val = adreno_dev->viz_flush_prim_count;
+	else if (param->type == KGSL_PROP_IS_MALU_ENABLED)
+		val = adreno_dev->malu_enabled ? 1 : 0;
 
 	return copy_prop(param, &val, sizeof(val));
 }
@@ -2679,7 +2706,13 @@ static int adreno_prop_calibrated_timer(struct kgsl_device *device,
 		return copy_prop(param, &val, sizeof(val));
 	}
 
-	return -EOPNOTSUPP;
+	/*
+	 * Returning -EOPNOTSUPP may cause userspace to treat the GET_PROPERTY
+	 * ioctl itself as unsupported, potentially blocking further property
+	 * queries. Since the ioctl is valid but this specific property is not
+	 * supported, return -EINVAL instead.
+	 */
+	return -EINVAL;
 }
 
 static int adreno_prop_uche_trap_base(struct kgsl_device *device,
@@ -2874,7 +2907,8 @@ int adreno_set_constraint(struct kgsl_device *device,
 	if ((status == 0) &&
 		(context->id == device->pwrctrl.constraint.owner_id)) {
 		trace_kgsl_constraint(device, device->pwrctrl.constraint.type,
-					device->pwrctrl.active_pwrlevel, 0, 0);
+			device->pwrctrl.active_pwrlevel, 0, 0,
+			device->pwrctrl.constraint.owner_id);
 		device->pwrctrl.constraint.type = KGSL_CONSTRAINT_NONE;
 	}
 
@@ -3631,7 +3665,7 @@ int adreno_verify_cmdobj(struct kgsl_device_private *dev_priv,
 
 			/* Only allow mALU submissions if hardware supports mALU */
 			if ((drawobj[i]->flags & KGSL_DRAWOBJ_USES_MALU) &&
-				!test_bit(ADRENO_DEVICE_ALLOW_MALU_WORKLOAD, &adreno_dev->priv)) {
+				!adreno_dev->malu_enabled) {
 				dev_err_once(device->dev, "mALU workload isn't supported\n");
 				return -EINVAL;
 			}
