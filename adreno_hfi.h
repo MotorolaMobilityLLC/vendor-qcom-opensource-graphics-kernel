@@ -82,6 +82,8 @@
 #define HFI_FEATURE_TDCVS		30
 #define HFI_FEATURE_DCE		31
 #define HFI_FEATURE_IFF_PCLX		32
+#define HFI_FEATURE_THINMEM_CFG		38
+
 #define HFI_FEATURE_SOFT_RESET		0x10000001
 #define HFI_FEATURE_DCVS_PROFILE	0x10000002
 #define HFI_FEATURE_FAST_CONTEXT_DESTROY	0x10000003
@@ -540,6 +542,8 @@ enum hfi_msg_type {
 	F2H_MSG_SYNCOBJ_QUERY		= 153,
 	H2F_MSG_WARMBOOT_CMD		= 154,
 	F2H_MSG_PROCESS_TRACE		= 155,
+	H2F_MSG_CONTEXT_PRI_UPDATE	= 156,
+	F2H_MSG_CONTEXT_PRI_UPDATE_DONE	= 157,
 	F2H_MSG_PLATFORM_LA		= 200,
 	H2F_MSG_PLATFORM_LA		= 201,
 	F2H_MSG_PLATFORM_WIN		= 202, /* Reserved */
@@ -947,6 +951,15 @@ struct hfi_unregister_ctxt_cmd {
 	u32 ts;
 } __packed;
 
+/* H2F */
+struct hfi_context_priority_update_cmd {
+	u32 hdr;
+	u32 version;
+	u32 ctxt_id;
+	u32 new_ctx_pri;
+	u64 flags;
+} __packed;
+
 struct hfi_issue_ib {
 	u64 addr;
 	u32 size;
@@ -1021,6 +1034,14 @@ struct hfi_ts_retire_cmd {
 	u64 active;
 	u32 version;
 	u32 flags;
+} __packed;
+
+/* F2H */
+struct hfi_context_priority_update_done_cmd {
+	u32 hdr;
+	u32 ctxt_id;
+	u32 cur_ctx_pri;
+	u32 new_ctx_pri;
 } __packed;
 
 /* H2F */
@@ -1244,7 +1265,17 @@ struct hfi_scale_gmu_cmd {
 enum h2f_platform_action {
 	H2F_ST_MSG_PROFILE_REGISTER,
 	H2F_ST_MSG_PWR_BUDGET,
+	H2F_ST_MSG_DEADLINE_BOOST,
 };
+
+struct hfi_msg_deadline_boost {
+	/** @header: Header for deadline boost message packet */
+	struct hfi_msg_platform header;
+	/** @version: Version of the message packet */
+	u32 version;
+	/** @ctx_id: Context id of the context owning the dma fence that expred */
+	u32 ctx_id;
+} __packed;
 
 /* H2F */
 struct hfi_profile_register {
@@ -1564,6 +1595,9 @@ enum gpu_tuning_attr {
 	GPU_TUNING_KEY_BUS_MAX_FREQUENCY = 14,
 	GPU_TUNING_KEY_MIN_AB_MBPS = 15,
 	GPU_TUNING_KEY_MAX_AB_MBPS = 16,
+	GPU_TUNING_KEY_DEADLINE_BOOST_PWRLEVEL_BASE = 17,
+	GPU_TUNING_KEY_DEADLINE_BOOST_STRIDE_PERCENTAGE = 18,
+	GPU_TUNING_KEY_DEADLINE_BOOST_RELEASE_NUM_FRAMES = 19,
 	GPU_TUNING_KEY_MAX,
 };
 

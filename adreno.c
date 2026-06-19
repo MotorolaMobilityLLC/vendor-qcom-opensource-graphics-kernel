@@ -183,6 +183,7 @@ int adreno_get_firmware(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	const struct firmware *fw = NULL;
 	int ret;
+	u64 memflags = KGSL_MEMFLAGS_GPUREADONLY;
 
 	if (!IS_ERR_OR_NULL(firmware->memdesc))
 		return 0;
@@ -195,8 +196,11 @@ int adreno_get_firmware(struct adreno_device *adreno_dev,
 		return ret;
 	}
 
+	if (adreno_is_a622(adreno_dev))
+		memflags |= FIELD_PREP(KGSL_CACHEMODE_MASK, KGSL_CACHEMODE_WRITEBACK);
+
 	firmware->memdesc = kgsl_allocate_global(device, fw->size - 4, 0,
-				KGSL_MEMFLAGS_GPUREADONLY, KGSL_MEMDESC_UCODE,
+				memflags, KGSL_MEMDESC_UCODE,
 				"ucode");
 
 	ret = PTR_ERR_OR_ZERO(firmware->memdesc);
@@ -1331,6 +1335,8 @@ const char *hfi_feature_to_string(u32 feature)
 		return "AQE";
 	case HFI_FEATURE_FAST_CONTEXT_DESTROY:
 		return "FAST_CONTEXT_DESTROY";
+	case HFI_FEATURE_THINMEM_CFG:
+		return "THINMEM_CFG";
 	}
 	return "unknown";
 }
@@ -2730,6 +2736,19 @@ static int adreno_prop_uche_trap_base(struct kgsl_device *device,
 	return copy_prop(param, &val, sizeof(val));
 }
 
+static int adreno_prop_min_context_priority(struct kgsl_device *device,
+		struct kgsl_device_getproperty *param)
+{
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	/*
+	 * Retrieve the minimum context priority allowed for the calling
+	 * process based on its privileges and Kconfig settings.
+	 */
+	u32 min_priority = adreno_context_min_priority(adreno_dev);
+
+	return copy_prop(param, &min_priority, sizeof(min_priority));
+}
+
 static const struct {
 	int type;
 	int (*func)(struct kgsl_device *device,
@@ -2760,6 +2779,7 @@ static const struct {
 	{ KGSL_PROP_VIZ_FLUSH_DRAW_COUNT, adreno_prop_u32 },
 	{ KGSL_PROP_VIZ_FLUSH_PRIM_COUNT, adreno_prop_u32 },
 	{ KGSL_PROP_SW_CALIBRATED_TIMER, adreno_prop_calibrated_timer},
+	{ KGSL_PROP_MIN_CONTEXT_PRIORITY, adreno_prop_min_context_priority },
 };
 
 static int adreno_getproperty(struct kgsl_device *device,
@@ -3994,15 +4014,15 @@ static void adreno_deassert_gbif_halt(struct kgsl_device *device)
 		gpudev->deassert_gbif_halt(adreno_dev);
 }
 
-static void adreno_create_hw_fence(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+static void adreno_setup_fence(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 
 	if (WARN_ON(!adreno_dev->dispatch_ops))
 		return;
 
-	if (adreno_dev->dispatch_ops->create_hw_fence)
-		adreno_dev->dispatch_ops->create_hw_fence(adreno_dev, kfence);
+	if (adreno_dev->dispatch_ops->setup_fence)
+		adreno_dev->dispatch_ops->setup_fence(adreno_dev, kfence);
 }
 
 u64 adreno_read_cx_timer(struct adreno_device *adreno_dev)
@@ -4159,7 +4179,7 @@ static const struct kgsl_functable adreno_functable = {
 	.queue_recurring_cmd = adreno_queue_recurring_cmd,
 	.dequeue_recurring_cmd = adreno_dequeue_recurring_cmd,
 	.set_isdb_breakpoint_registers = adreno_set_isdb_breakpoint_registers,
-	.create_hw_fence = adreno_create_hw_fence,
+	.setup_fence = adreno_setup_fence,
 	.gmu_based_dcvs_pwr_ops = adreno_gmu_based_dcvs_pwr_ops,
 	.set_thermal_index = adreno_set_thermal_index,
 	.alloc_dcvs_profile_memory = adreno_alloc_dcvs_profile_memory,

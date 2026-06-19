@@ -683,7 +683,7 @@ static void gen8_process_syncobj_query_work(struct kthread_work *work)
 	struct cmd_list_obj *obj;
 	bool missing = true;
 
-	mutex_lock(&hwsched->mutex);
+	kgsl_mutex_lock(&hwsched->mutex);
 	kgsl_mutex_lock(&device->mutex);
 
 	/* If context is bad, we don't care about the sync object query */
@@ -724,7 +724,7 @@ static void gen8_process_syncobj_query_work(struct kthread_work *work)
 
 unlock:
 	kgsl_mutex_unlock(&device->mutex);
-	mutex_unlock(&hwsched->mutex);
+	kgsl_mutex_unlock(&hwsched->mutex);
 
 	kgsl_context_put(context);
 	kfree(query_work);
@@ -952,7 +952,7 @@ static void gen8_defer_hw_fence_work(struct kthread_work *work)
 	 * Grab the dispatcher and device mutex as we don't want to race with concurrent fault
 	 * recovery
 	 */
-	mutex_lock(&adreno_dev->hwsched.mutex);
+	kgsl_mutex_lock(&adreno_dev->hwsched.mutex);
 	kgsl_mutex_lock(&device->mutex);
 
 	spin_lock(&hwf->lock);
@@ -981,7 +981,7 @@ static void gen8_defer_hw_fence_work(struct kthread_work *work)
 
 unlock:
 	kgsl_mutex_unlock(&device->mutex);
-	mutex_unlock(&adreno_dev->hwsched.mutex);
+	kgsl_mutex_unlock(&adreno_dev->hwsched.mutex);
 }
 
 static int _check_hw_fence_ack_failure(struct kgsl_device *device, u32 *result)
@@ -1069,6 +1069,36 @@ int gen8_hwsched_process_f2h_platform_msg(struct adreno_device *adreno_dev, u32 
 	return 0;
 }
 
+static void gen8_handle_ctx_priority_update_done(struct adreno_device *adreno_dev, u32 *rcvd)
+{
+	struct hfi_context_priority_update_done_cmd *cmd =
+		(struct hfi_context_priority_update_done_cmd *)rcvd;
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct kgsl_context *context = NULL;
+	struct adreno_context *drawctxt;
+	int ret;
+
+	read_lock(&device->context_lock);
+	context = idr_find(&device->context_idr, cmd->ctxt_id);
+	ret = _kgsl_context_get(context);
+	read_unlock(&device->context_lock);
+
+	if (!ret)
+		return;
+
+	drawctxt = ADRENO_CONTEXT(context);
+
+	spin_lock(&drawctxt->lock);
+	context->priority = cmd->new_ctx_pri;
+	context->flags = (context->flags & ~KGSL_CONTEXT_PRIORITY_MASK) |
+		((cmd->new_ctx_pri << KGSL_CONTEXT_PRIORITY_SHIFT) &
+		KGSL_CONTEXT_PRIORITY_MASK);
+	drawctxt->pending_ctx_pri = 0;
+	spin_unlock(&drawctxt->lock);
+
+	kgsl_context_put(context);
+}
+
 void gen8_hwsched_process_msgq(struct adreno_device *adreno_dev)
 {
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
@@ -1121,6 +1151,9 @@ void gen8_hwsched_process_msgq(struct adreno_device *adreno_dev)
 			break;
 		case F2H_MSG_SYNCOBJ_QUERY:
 			gen8_trigger_syncobj_query(adreno_dev, rcvd);
+			break;
+		case F2H_MSG_CONTEXT_PRI_UPDATE_DONE:
+			gen8_handle_ctx_priority_update_done(adreno_dev, rcvd);
 			break;
 		case F2H_MSG_GMU_CNTR_RELEASE: {
 			struct hfi_gmu_cntr_release_cmd *cmd =
@@ -1254,16 +1287,20 @@ static int check_ack_failure(struct adreno_device *adreno_dev,
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	u64 ticks = gpudev->read_alwayson(adreno_dev);
 
-	if (ack->results[2] != 0xffffffff)
+	if (ack->results[2] == 0)
 		return 0;
 
 	dev_err(GMU_PDEV_DEV(device),
-		"ACK error: sender id %d seqnum %d\n",
+		"ACK error: sender id %d seqnum %d ret 0x%x\n",
 		MSG_HDR_GET_ID(ack->sent_hdr),
-		MSG_HDR_GET_SEQNUM(ack->sent_hdr));
+		MSG_HDR_GET_SEQNUM(ack->sent_hdr),
+		ack->results[2]);
 
-	KGSL_GMU_CORE_FORCE_PANIC(device->gmu_core.gf_panic,
-				GMU_PDEV(device), ticks, GMU_FAULT_HFI_ACK);
+	/* GMU fatal error, trigger force a panic */
+	if (ack->results[2] == 0xffffffff)
+		KGSL_GMU_CORE_FORCE_PANIC(device->gmu_core.gf_panic,
+					GMU_PDEV(device), ticks, GMU_FAULT_HFI_ACK);
+
 	return -EINVAL;
 }
 
@@ -1630,6 +1667,25 @@ static int enable_preemption(struct adreno_device *adreno_dev)
 		FIELD_PREP(GENMASK(31, 4), ADRENO_PREEMPT_TIMEOUT) |
 		FIELD_PREP(GENMASK(3, 0), 0xf));
 
+}
+
+static void gen8_hfi_send_thinmem_cfg_feature_ctrl(struct adreno_device *adreno_dev)
+{
+	const struct adreno_gen8_core *gen8_core = to_gen8_core(adreno_dev);
+	u32 thinmem_cfg_data = gen8_core->thinmem_cfg_data;
+	u32 data;
+
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GMU_THINMEM_CFG) || !thinmem_cfg_data)
+		return;
+
+	/* THINMEM_CFG is available on GMU version 5.06.09 and later */
+	if (KGSL_DEVICE(adreno_dev)->gmu_core.ver.core < GMU_VERSION(5, 6, 9))
+		return;
+
+	/* Bits [7:4] contains the thinmem_cfg data to add */
+	data = FIELD_PREP(GENMASK(7, 4), thinmem_cfg_data);
+
+	gen8_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_THINMEM_CFG, 1, data);
 }
 
 static int enable_gmu_stats(struct adreno_device *adreno_dev)
@@ -2841,6 +2897,8 @@ static int gen8_hwsched_feature_ctrl(struct adreno_device *adreno_dev)
 		gen8_hfi_send_set_value(adreno_dev,
 			HFI_VALUE_LOG_GROUP, 0, gmu->log_group_mask);
 
+	gen8_hfi_send_thinmem_cfg_feature_ctrl(adreno_dev);
+
 	ret = gen8_hfi_send_spel_feature_ctrl(adreno_dev);
 	if (ret)
 		goto err;
@@ -3329,6 +3387,33 @@ static int send_context_pointers(struct adreno_device *adreno_dev,
 	return gen8_hfi_send_cmd_async(adreno_dev, &cmd, sizeof(cmd));
 }
 
+/* Apply any pending ctx pri update that was deferred while the GPU was in SLUMBER */
+static void gen8_apply_pending_ctx_priority_update(struct kgsl_context *context)
+{
+	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+	u32 old_prio, new_prio;
+
+	spin_lock(&drawctxt->lock);
+	if (!drawctxt->pending_ctx_pri) {
+		spin_unlock(&drawctxt->lock);
+		return;
+	}
+
+	old_prio = context->priority;
+	new_prio = drawctxt->pending_ctx_pri;
+
+	context->flags =
+		(context->flags & ~KGSL_CONTEXT_PRIORITY_MASK) |
+		((new_prio << KGSL_CONTEXT_PRIORITY_SHIFT) &
+		 KGSL_CONTEXT_PRIORITY_MASK);
+	context->priority = new_prio;
+	drawctxt->pending_ctx_pri = 0;
+	spin_unlock(&drawctxt->lock);
+
+	trace_adreno_ctx_priority_update_done(context->id, old_prio, new_prio,
+		KGSL_CTX_PRI_TO_RB_LEVEL(old_prio), KGSL_CTX_PRI_TO_RB_LEVEL(new_prio), 0);
+}
+
 static int hfi_context_register(struct adreno_device *adreno_dev,
 	struct kgsl_context *context)
 {
@@ -3339,6 +3424,8 @@ static int hfi_context_register(struct adreno_device *adreno_dev,
 
 	if (context->gmu_registered)
 		return 0;
+
+	gen8_apply_pending_ctx_priority_update(context);
 
 	ret = send_context_register(adreno_dev, context);
 	if (ret) {
@@ -3483,6 +3570,7 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
 	struct hfi_submit_syncobj *cmd;
 	struct hfi_syncobj *obj = NULL;
 	struct kgsl_drawobj_sync_hw_fence *hw_fence;
+	int ret;
 
 	/* Add hfi_syncobj struct for sync object */
 	cmd_sizebytes = sizeof(*cmd) +
@@ -3503,7 +3591,7 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
 		if (is_kgsl_fence(fence)) {
 			populate_kgsl_fence(hw_fence, obj);
 		} else {
-			int ret = adreno_hwsched_import_external_fence(adreno_dev,
+			ret = adreno_hwsched_import_external_fence(adreno_dev,
 				hw_fence, syncobj, obj);
 
 			if (ret)
@@ -3533,8 +3621,17 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
 	seqnum = atomic_inc_return(&adreno_dev->hwsched.submission_seqnum);
 	cmd->hdr = MSG_HDR_SET_SEQNUM_SIZE(cmd->hdr, seqnum, cmd_sizebytes >> 2);
 
-	return adreno_gmu_context_queue_write(adreno_dev, &drawctxt->gmu_context_queue,
+	ret = adreno_gmu_context_queue_write(adreno_dev, &drawctxt->gmu_context_queue,
 			(u32 *)cmd, cmd_sizebytes, drawobj, NULL);
+	if (ret)
+		return ret;
+
+	/* Raise the dispatch interrupt if there is no cmdbatch following this sync object */
+	if (!test_bit(KGSL_SYNCOBJ_HAS_CMDBATCH, &syncobj->flags))
+		gmu_core_regwrite(KGSL_DEVICE(adreno_dev), GEN8_GMUCX_HOST2GMU_INTR_SET,
+			DISPQ_SYNC_IRQ_BIT(get_irq_bit(adreno_dev, drawobj->context)));
+
+	return ret;
 }
 
 int gen8_hwsched_check_context_inflight_hw_fences(struct adreno_device *adreno_dev,
@@ -4702,6 +4799,83 @@ done:
 	return ret;
 }
 
+static int gen8_defer_ctx_priority_update(struct kgsl_context *context,
+	u32 cur_ctx_pri, u32 new_ctx_pri)
+{
+	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+
+	spin_lock(&drawctxt->lock);
+	context->flags =
+		(context->flags & ~KGSL_CONTEXT_PRIORITY_MASK) |
+		((new_ctx_pri << KGSL_CONTEXT_PRIORITY_SHIFT) &
+		 KGSL_CONTEXT_PRIORITY_MASK);
+	context->priority = new_ctx_pri;
+	drawctxt->pending_ctx_pri = new_ctx_pri;
+	spin_unlock(&drawctxt->lock);
+
+	trace_adreno_ctx_priority_update_request(context->id,
+			cur_ctx_pri, new_ctx_pri,
+			KGSL_CTX_PRI_TO_RB_LEVEL(cur_ctx_pri),
+			KGSL_CTX_PRI_TO_RB_LEVEL(new_ctx_pri),
+			0, 0, 0);
+
+	return 0;
+}
+
+int gen8_hwsched_context_priority_update(struct adreno_device *adreno_dev,
+	struct kgsl_context *context, u32 new_ctx_pri)
+{
+	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
+	struct hfi_context_priority_update_cmd cmd = {0};
+	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+	u32 cur_ctx_pri = context->priority;
+	u32 new_level = KGSL_CTX_PRI_TO_RB_LEVEL(new_ctx_pri);
+	u32 old_level = KGSL_CTX_PRI_TO_RB_LEVEL(cur_ctx_pri);
+	int ret;
+
+	/* LPAC has a fixed RB; dynamic priority is not supported */
+	if (context->flags & KGSL_CONTEXT_LPAC)
+		return -EOPNOTSUPP;
+
+	/* RB0 is reserved for real-time workloads, ctx pri change not allowed */
+	if (!new_level || !old_level)
+		return -EOPNOTSUPP;
+
+	/* No-op: priority is already at the requested value */
+	if (new_ctx_pri == cur_ctx_pri)
+		return 0;
+
+	/*
+	 * Defer if the GPU is in slumber OR if the context is unregistered
+	 * with the GMU (during slumber). In both cases the update is applied
+	 * at the next context registration
+	 */
+	if (!test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags) ||
+		!context->gmu_registered)
+		return gen8_defer_ctx_priority_update(context, cur_ctx_pri, new_ctx_pri);
+
+	ret = CMD_MSG_HDR(cmd, H2F_MSG_CONTEXT_PRI_UPDATE);
+	if (ret)
+		return ret;
+
+	cmd.ctxt_id = context->id;
+	cmd.version = 1;
+	cmd.new_ctx_pri = new_ctx_pri;
+
+	ret = gen8_hfi_send_cmd_async(adreno_dev, &cmd, sizeof(cmd));
+	if (ret) {
+		dev_err_ratelimited(GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev)),
+		"ctx %u: priority update from %u to %u failed: %d\n",
+		context->id, cur_ctx_pri, new_ctx_pri, ret);
+		new_ctx_pri = 0;
+	}
+
+	spin_lock(&drawctxt->lock);
+	drawctxt->pending_ctx_pri = new_ctx_pri;
+	spin_unlock(&drawctxt->lock);
+	return ret;
+}
+
 int gen8_hwsched_set_dcvs_profile(struct adreno_device *adreno_dev,
 	struct kgsl_process_private *proc_priv)
 {
@@ -4727,4 +4901,18 @@ int gen8_hwsched_set_dcvs_profile(struct adreno_device *adreno_dev,
 		proc_priv->profile.gmu_registered = true;
 
 	return ret;
+}
+
+int gen8_hwsched_send_deadline_boost(struct adreno_device *adreno_dev, u32 ctx_id)
+{
+	struct hfi_msg_deadline_boost cmd = {0};
+	struct hfi_msg_platform msg = {0};
+
+	msg.sub_type = H2F_ST_MSG_DEADLINE_BOOST;
+	CMD_MSG_HDR(msg, H2F_MSG_PLATFORM_LA);
+	cmd.header = msg;
+	cmd.version = 1;
+	cmd.ctx_id = ctx_id;
+
+	return gen8_hfi_send_cmd_async(adreno_dev, &cmd, sizeof(cmd));
 }

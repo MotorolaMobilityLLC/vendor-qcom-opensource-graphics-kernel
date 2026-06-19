@@ -200,8 +200,8 @@ struct kgsl_functable {
 		struct kgsl_context *context);
 	/** set_isdb_breakpoint_registers: Program isdb registers to issue break command */
 	void (*set_isdb_breakpoint_registers)(struct kgsl_device *device);
-	/** @create_hw_fence: Create a hardware fence */
-	void (*create_hw_fence)(struct kgsl_device *device, struct kgsl_sync_fence *kfence);
+	/** @setup_fence: Setup a fence */
+	void (*setup_fence)(struct kgsl_device *device, struct kgsl_sync_fence *kfence);
 	/** @gmu_based_dcvs_pwr_ops: Function ops for GMU based DCVS power operations */
 	int (*gmu_based_dcvs_pwr_ops)(struct kgsl_device *device, u32 arg,
 		enum gpu_pwrlevel_op op);
@@ -410,6 +410,16 @@ struct kgsl_device {
 	bool host_based_dcvs;
 	/** @syncobj_hw_fence_cache: Kmem cache for hardware fences in a sync object */
 	struct kmem_cache *syncobj_hw_fence_cache;
+	/** @fence_deadline_boost: Flag to indicate if deadline boost is enabled */
+	bool fence_deadline_boost;
+	/** @deadline_worker: Worker thread to send missed deadline hint to GMU */
+	struct kthread_worker *deadline_worker;
+	/** @prev_missed_deadline: previous deadline for the vsync */
+	ktime_t prev_missed_deadline;
+	/** @prev_deadline_ktime: Previous ktime of deadline boost sent */
+	ktime_t prev_deadline_ktime;
+	/** @bootcomplete_ktime: ktime of gpu boot completion */
+	ktime_t bootcomplete_ktime;
 };
 
 #define KGSL_MMU_DEVICE(_mmu) \

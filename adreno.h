@@ -6,6 +6,7 @@
 #ifndef __ADRENO_H
 #define __ADRENO_H
 
+#include <linux/capability.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/soc/qcom/llcc-qcom.h>
@@ -198,6 +199,12 @@
 #define ADRENO_ACD_AVG BIT_ULL(32)
 /* GMU and kernel supports synx */
 #define ADRENO_SYNX BIT_ULL(33)
+/* Enable tracking and handling of fence deadlines */
+#define ADRENO_FENCE_DEADLINE_BOOST BIT_ULL(34)
+/* GMU supports thinmem_cfg feature */
+#define ADRENO_GMU_THINMEM_CFG BIT_ULL(35)
+/* Enable dynamic context priority (RB migration) */
+#define ADRENO_GMU_DYNAMIC_CTX_PRIORITY BIT_ULL(36)
 
 /*
  * Adreno GPU quirks - control bits for various workarounds
@@ -375,6 +382,11 @@ struct adreno_gpudev;
 
 #define PREEMPT_SCRATCH_ADDR(dev, id) \
 	((dev)->preempt.scratch->gpuaddr + PREEMPT_SCRATCH_OFFSET(id))
+
+#define BCL_RESP_TYPE_MASK   BIT(0)
+#define BCL_SID0_MASK        GENMASK(7, 1)
+#define BCL_SID1_MASK        GENMASK(14, 8)
+#define BCL_SID2_MASK        GENMASK(21, 15)
 
 /**
  * enum adreno_preempt_states
@@ -616,8 +628,8 @@ struct adreno_dispatch_ops {
 			struct adreno_context *drawctxt);
 	int (*setup_context)(struct adreno_device *adreno_dev,
 			struct adreno_context *drawctxt);
-	/* @create_hw_fence: Create a hardware fence */
-	void (*create_hw_fence)(struct adreno_device *adreno_dev, struct kgsl_sync_fence *kfence);
+	/* @setup_fence: Setup a fence */
+	void (*setup_fence)(struct adreno_device *adreno_dev, struct kgsl_sync_fence *kfence);
 };
 
 /**
@@ -1850,6 +1862,30 @@ static inline bool adreno_is_preemption_enabled(
 				struct adreno_device *adreno_dev)
 {
 	return test_bit(ADRENO_DEVICE_PREEMPTION, &adreno_dev->priv);
+}
+
+/* Return the minimum context priority allowed for a user process */
+static inline u32 adreno_context_min_priority(struct adreno_device *adreno_dev)
+{
+	u32 max_priority_levels = (KGSL_CONTEXT_PRIORITY_MASK >>
+			KGSL_CONTEXT_PRIORITY_SHIFT) + 1;
+
+	/*
+	 * Restrictions apply only for unprivileged callers when preemption
+	 * is enabled and more than one ringbuffer is available.
+	 */
+	if (!IS_ENABLED(CONFIG_QCOM_KGSL_RESTRICT_CONTEXT_PRIORITY) ||
+			capable(CAP_SYS_NICE) ||
+			!adreno_is_preemption_enabled(adreno_dev) ||
+			(adreno_dev->num_ringbuffers <= 1)) {
+		return 0;
+	}
+
+	/*
+	 * Unprivileged processes are restricted from using RB 0.
+	 * Return the lowest numerical priority level that maps to RB 1.
+	 */
+	return (max_priority_levels / adreno_dev->num_ringbuffers);
 }
 
 /**

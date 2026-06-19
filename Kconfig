@@ -83,6 +83,16 @@ config QCOM_KGSL_USE_SHMEM
 	  But using shmem will help in making kgsl pages available for
 	  reclaiming.
 
+config QCOM_KGSL_USE_SHMEM_MTHP
+	bool "Enable shmem mTHP support for memory allocations"
+	depends on QCOM_KGSL_USE_SHMEM
+	depends on TRANSPARENT_HUGEPAGE
+	help
+	  Enable multi-size Transparent Huge Page (mTHP) support for KGSL driver.
+	  This allows the kernel to back KGSL shmem buffers with larger folios
+	  instead of only base pages. This reduces allocation overhead, improves
+	  TLB efficiency, and minimizes page management cost.
+
 config QCOM_KGSL_PROCESS_RECLAIM
 	bool "Make driver pages available for reclaim"
 	select QCOM_KGSL_USE_SHMEM
@@ -142,3 +152,13 @@ config QCOM_KGSL_DEVCOREDUMP
 	  instead of the custom sysfs interface. Snapshot data will be
 	  accessible through /sys/class/devcoredump/ interface. If enabled,
 	  the snapshot/dump sysfs node will not be set up.
+
+config QCOM_KGSL_RESTRICT_CONTEXT_PRIORITY
+	bool "Limit priority context creation based on CAP_SYS_NICE"
+	help
+	  Say 'Y' to restrict KGSL context priority levels that map to ringbuffer 0
+	  to processes only with the CAP_SYS_NICE capability. Unprivileged
+	  processes requesting these levels will be clamped to the minimum
+	  non-RB0 level, limiting those to lower priority levels. This reserves
+	  the highest priority levels for critical system tasks such as
+	  compositors like SurfaceFlinger.

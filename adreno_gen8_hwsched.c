@@ -764,6 +764,7 @@ static int gen8_hwsched_gpu_boot(struct adreno_device *adreno_dev)
 	 * as false so that in the next run we can do warmboot
 	 */
 	clear_bit(GMU_FORCE_COLDBOOT, &device->gmu_core.flags);
+	device->bootcomplete_ktime = ktime_get();
 err:
 	gen8_gmu_oob_clear(device, oob_gpu);
 
@@ -1155,6 +1156,7 @@ no_gx_power:
 
 	gen8_hwsched_soccp_vote(adreno_dev, false);
 
+	device->bootcomplete_ktime = 0;
 	kgsl_pwrctrl_set_state(device, KGSL_STATE_SLUMBER);
 
 	return ret;
@@ -1887,6 +1889,19 @@ static void gen8_hwsched_set_tuning_param(struct adreno_device *adreno_dev, u32 
 	}
 }
 
+static void gen8_hwsched_notify_deadline_boost(struct adreno_device *adreno_dev, u32 ctx_id)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+
+	kgsl_mutex_lock(&device->mutex);
+
+	/* If GMU is up, send the HFI */
+	if (device->state == KGSL_STATE_ACTIVE)
+		gen8_hwsched_send_deadline_boost(adreno_dev, ctx_id);
+
+	kgsl_mutex_unlock(&device->mutex);
+}
+
 struct adreno_dcvs_tuning_attribute {
 	struct kobj_attribute attr;
 	u32 tuning_attr;
@@ -1957,6 +1972,11 @@ DCVS_TUNABLES_SYSFS(max_freq_mhz, GPU_TUNING_KEY_MAX_GPU_FREQUENCY);
 DCVS_TUNABLES_SYSFS(mod_percent, GPU_TUNING_KEY_MOD_PERCENT);
 DCVS_TUNABLES_SYSFS(bus_min_freq_mhz, GPU_TUNING_KEY_BUS_MIN_FREQUENCY);
 DCVS_TUNABLES_SYSFS(bus_max_freq_mhz, GPU_TUNING_KEY_BUS_MAX_FREQUENCY);
+DCVS_TUNABLES_SYSFS(deadline_boost_base_freq_mhz, GPU_TUNING_KEY_DEADLINE_BOOST_PWRLEVEL_BASE);
+DCVS_TUNABLES_SYSFS(deadline_boost_stride_percentage,
+		GPU_TUNING_KEY_DEADLINE_BOOST_STRIDE_PERCENTAGE);
+DCVS_TUNABLES_SYSFS(deadline_boost_release_num_frames,
+		GPU_TUNING_KEY_DEADLINE_BOOST_RELEASE_NUM_FRAMES);
 
 static struct attribute *dcvs_tunables_attrs[] = {
 	&dcvs_attr_penalty_up.attr.attr,
@@ -1974,6 +1994,9 @@ static struct attribute *dcvs_tunables_attrs[] = {
 	&dcvs_attr_mod_percent.attr.attr,
 	&dcvs_attr_bus_min_freq_mhz.attr.attr,
 	&dcvs_attr_bus_max_freq_mhz.attr.attr,
+	&dcvs_attr_deadline_boost_base_freq_mhz.attr.attr,
+	&dcvs_attr_deadline_boost_stride_percentage.attr.attr,
+	&dcvs_attr_deadline_boost_release_num_frames.attr.attr,
 	NULL,
 };
 
@@ -2006,6 +2029,9 @@ static const char * const dcvs_tunables_strings[] = {
 	[GPU_TUNING_KEY_BUS_MAX_FREQUENCY] = "bus_max_freq_mhz",
 	[GPU_TUNING_KEY_MIN_AB_MBPS] = NULL,
 	[GPU_TUNING_KEY_MAX_AB_MBPS] = NULL,
+	[GPU_TUNING_KEY_DEADLINE_BOOST_PWRLEVEL_BASE] = "deadline_boost_base_freq_mhz",
+	[GPU_TUNING_KEY_DEADLINE_BOOST_STRIDE_PERCENTAGE] = "deadline_boost_stride_percentage",
+	[GPU_TUNING_KEY_DEADLINE_BOOST_RELEASE_NUM_FRAMES] = "deadline_boost_release_num_frames",
 	[GPU_TUNING_KEY_MAX] = NULL
 };
 
@@ -2139,11 +2165,61 @@ static ssize_t gpu_maxclk_constraints_show(struct kobject *kobj, struct kobj_att
 			pwr->pwrlevels[thermal_max_pwrlevel].gpu_freq);
 }
 
+static void set_thermal(struct adreno_device *adreno_dev, void *priv)
+{
+	bool val = *((bool *)priv);
+
+	if (val)
+		set_bit(GMU_THERMAL_MITIGATION, &KGSL_DEVICE(adreno_dev)->gmu_core.flags);
+	else
+		clear_bit(GMU_THERMAL_MITIGATION, &KGSL_DEVICE(adreno_dev)->gmu_core.flags);
+}
+
+static ssize_t thermal_mitigation_show(struct device *dev, struct device_attribute *attr,
+		char *buf)
+{
+	struct gmu_core_device *gmu_core = dev_get_drvdata(dev);
+	struct kgsl_device *device = container_of(gmu_core, struct kgsl_device, gmu_core);
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	u32 val = 0;
+
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_GMU_THERMAL_MITIGATION) &&
+			test_bit(GMU_THERMAL_MITIGATION, &gmu_core->flags))
+		val = 1;
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", val);
+}
+
+static ssize_t thermal_mitigation_store(struct device *dev, struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct gmu_core_device *gmu_core = dev_get_drvdata(dev);
+	struct kgsl_device *device = container_of(gmu_core, struct kgsl_device, gmu_core);
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	bool val;
+	int ret;
+
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GMU_THERMAL_MITIGATION))
+		return count;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+
+	/* Power cycle the GPU for changes to take effect */
+	if (val != test_bit(GMU_THERMAL_MITIGATION, &gmu_core->flags))
+		adreno_power_cycle(adreno_dev, set_thermal, &val);
+
+	return count;
+}
+
 DCVS_SYSFS_RO(aggregated_max_gpuclk);
 DCVS_SYSFS_RO(gpu_maxclk_constraints);
 DCVS_SYSFS_RO(dcvs_tunables_default);
 DCVS_SYSFS_RO(dcvs_tunables_cur);
 DCVS_SYSFS_RO(gpu_load);
+
+DEVICE_ATTR_RW(thermal_mitigation);
 
 static struct attribute *dcvs_attrs[] = {
 	&dcvs_attr_aggregated_max_gpuclk.attr,
@@ -2212,7 +2288,9 @@ const struct adreno_hwsched_ops gen8_hwsched_ops = {
 	.preempt_count = gen8_hwsched_preempt_count_get,
 	.preempt_info = gen8_hwsched_preempt_info_get,
 	.create_hw_fence = gen8_hwsched_create_hw_fence,
+	.context_priority_update = gen8_hwsched_context_priority_update,
 	.set_dcvs_profile = gen8_hwsched_set_dcvs_profile,
+	.notify_deadline_boost = gen8_hwsched_notify_deadline_boost,
 };
 
 int gen8_hwsched_probe(struct platform_device *pdev,
@@ -2279,12 +2357,26 @@ int gen8_hwsched_probe(struct platform_device *pdev,
 			dev_warn(device->dev, "Unable to create adreno_tsense_wq\n");
 	}
 
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_FENCE_DEADLINE_BOOST) &&
+			ADRENO_FEATURE(adreno_dev, ADRENO_GMU_BASED_DCVS)) {
+		device->deadline_worker = kgsl_kthread_run_worker(0, "kgsl_deadline_worker");
+		if (IS_ERR(device->deadline_worker)) {
+			ret = PTR_ERR(device->deadline_worker);
+			device->deadline_worker = NULL;
+			dev_err(device->dev, "Failed to create deadline worker ret=%d\n", ret);
+			return ret;
+		}
+		device->fence_deadline_boost = true;
+	}
+
 	gmu_dev = GMU_PDEV_DEV(device);
 	WARN_ON(kobject_init_and_add(&adreno_dev->hwsched.tunables_kobj, &ktype_tunables,
 				&gmu_dev->kobj, "dcvs_tunables"));
 
 	WARN_ON(kobject_init_and_add(&adreno_dev->hwsched.dcvs_kobj, &ktype_dcvs,
 				&gmu_dev->kobj, "dcvs"));
+
+	WARN_ON(sysfs_create_file(&gmu_dev->kobj, &dev_attr_thermal_mitigation.attr));
 
 	return ret;
 }
@@ -2293,11 +2385,20 @@ void gen8_hwsched_remove(struct adreno_device *adreno_dev)
 {
 	struct gen8_device *gen8_dev = container_of(adreno_dev,
 					struct gen8_device, adreno_dev);
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct device *gmu_dev = GMU_PDEV_DEV(device);
+
+	sysfs_remove_file(&gmu_dev->kobj, &dev_attr_thermal_mitigation.attr);
 
 	if (gen8_dev->tsense_wq) {
 		flush_workqueue(gen8_dev->tsense_wq);
 		destroy_workqueue(gen8_dev->tsense_wq);
 		gen8_dev->tsense_wq = NULL;
+	}
+
+	if (!IS_ERR_OR_NULL(device->deadline_worker)) {
+		kthread_destroy_worker(device->deadline_worker);
+		device->deadline_worker = NULL;
 	}
 }
 

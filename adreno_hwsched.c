@@ -489,24 +489,28 @@ static int alloc_deferred_preempt_gmem(struct adreno_device *adreno_dev,
 	return 0;
 }
 
-static int adreno_hwsched_alloc_preempt_record_gmem(struct adreno_device *adreno_dev,
-	struct adreno_context *drawctxt)
+/*
+ * Allocate the GMEM portion of the preemption record for RB @level.
+ *
+ * For RB0: no GMEM record is needed, but the arrival of the first RB0
+ * context unblocks deferred GMEM allocation for any lower-priority RBs
+ * that were waiting on a higher-priority context to exist.
+ *
+ * For RBn: GMEM allocation is deferred until at least one context at a
+ * higher-priority (lower-numbered) RB has been created. If the dependency
+ * is not yet satisfied the level is queued in @pending and serviced when
+ * a qualifying higher-priority context arrives.
+ */
+static int _alloc_preempt_record_gmem_for_level(struct adreno_device *adreno_dev,
+	struct adreno_context *drawctxt, u32 level)
 {
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	struct kgsl_context *context = &drawctxt->base;
 	struct kgsl_device *device = context->device;
-	u32 level = adreno_get_level(context);
 	bool secure = !!(context->flags & KGSL_CONTEXT_SECURE);
 	unsigned long *first_created;
 	unsigned long *pending;
 	int ret = 0;
-
-	if (context->flags & KGSL_CONTEXT_LPAC)
-		return 0;
-
-	if (!ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) ||
-		!ADRENO_FEATURE(adreno_dev, ADRENO_DEFER_GMEM_ALLOC))
-		return 0;
 
 	/* Track secure and non-secure state independently */
 	first_created = secure ? &hwsched->rb_ctx_first_created_sec :
@@ -514,7 +518,7 @@ static int adreno_hwsched_alloc_preempt_record_gmem(struct adreno_device *adreno
 	pending = secure ? &hwsched->rb_ctx_gmem_pending_sec :
 			   &hwsched->rb_ctx_gmem_pending_nonsec;
 
-	/* Fast path: RB0 needs no GMEM, RBn skips if GMEM already exists */
+	/* Fast path: RB0 needs no GMEM; RBn skips if GMEM already exists */
 	if (!level) {
 		if (READ_ONCE(*first_created) & BIT(0))
 			return 0;
@@ -537,7 +541,7 @@ static int adreno_hwsched_alloc_preempt_record_gmem(struct adreno_device *adreno
 	else
 		goto unlock;
 
-	/* RB0 itself needs no GMEM, but it can unblock low priority RBs */
+	/* RB0 itself needs no GMEM, but its first context unblocks pending RBs */
 	if (!level) {
 		ret = alloc_deferred_preempt_gmem(adreno_dev, 0, secure);
 		if (ret)
@@ -569,6 +573,50 @@ static int adreno_hwsched_alloc_preempt_record_gmem(struct adreno_device *adreno
 unlock:
 	kgsl_mutex_unlock(&device->mutex);
 	return ret;
+}
+
+static int adreno_hwsched_alloc_preempt_record_gmem(struct adreno_device *adreno_dev,
+	struct adreno_context *drawctxt)
+{
+	struct kgsl_context *context = &drawctxt->base;
+	u32 level;
+
+	if (context->flags & KGSL_CONTEXT_LPAC)
+		return 0;
+
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) ||
+		!ADRENO_FEATURE(adreno_dev, ADRENO_DEFER_GMEM_ALLOC))
+		return 0;
+
+	level = adreno_get_level(context);
+
+	return _alloc_preempt_record_gmem_for_level(adreno_dev, drawctxt, level);
+}
+
+int adreno_hwsched_ensure_gmem_for_priority(struct adreno_device *adreno_dev,
+	struct adreno_context *drawctxt, u32 new_ctx_pri)
+{
+	struct kgsl_context *context = &drawctxt->base;
+	u32 level;
+
+	if (context->flags & KGSL_CONTEXT_LPAC)
+		return 0;
+
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_PREEMPTION) ||
+		!ADRENO_FEATURE(adreno_dev, ADRENO_DEFER_GMEM_ALLOC))
+		return 0;
+
+	level = KGSL_CTX_PRI_TO_RB_LEVEL(new_ctx_pri);
+	level = min_t(u32, level, KGSL_PRIORITY_MAX_RB_LEVELS - 1);
+
+	/*
+	 * Allocate the GMEM portion of the preemption record for the target RB
+	 * level if it has not been allocated yet. Always call through for level 0
+	 * as well: although RB0 itself needs no GMEM record, a dynamic move to
+	 * RB0 must trigger deferred GMEM allocation for any lower-priority RBs
+	 * that were waiting on a higher-priority context to exist.
+	 */
+	return _alloc_preempt_record_gmem_for_level(adreno_dev, drawctxt, level);
 }
 
 static bool is_cmdobj(struct kgsl_drawobj *drawobj)
@@ -652,7 +700,9 @@ static bool _marker_expired(struct kgsl_drawobj_cmd *markerobj)
 {
 	struct kgsl_drawobj *drawobj = DRAWOBJ(markerobj);
 
+	/* Markers that are not EOFs can be retired on the CPU */
 	return (drawobj->flags & KGSL_DRAWOBJ_MARKER) &&
+		!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME) &&
 		kgsl_check_timestamp(drawobj->device, drawobj->context,
 		markerobj->marker_timestamp);
 }
@@ -921,7 +971,7 @@ static int hwsched_queue_context(struct adreno_device *adreno_dev,
 	job->drawctxt = drawctxt;
 
 	trace_dispatch_queue_context(drawctxt);
-	llist_add(&job->node, &hwsched->jobs[drawctxt->base.priority]);
+	llist_add(&job->node, &hwsched->jobs[adreno_get_level(&drawctxt->base)]);
 
 	return 0;
 }
@@ -1200,9 +1250,11 @@ static void hwsched_handle_jobs_list(struct adreno_device *adreno_dev,
 		 * happened and it should go back on the regular queue
 		 */
 		if (ret == -ENOSPC)
-			llist_add(&job->node, &hwsched->requeue[id]);
+			llist_add(&job->node,
+				&hwsched->requeue[adreno_get_level(&job->drawctxt->base)]);
 		else
-			llist_add(&job->node, &hwsched->jobs[id]);
+			llist_add(&job->node,
+				&hwsched->jobs[adreno_get_level(&job->drawctxt->base)]);
 	}
 }
 
@@ -1265,7 +1317,7 @@ static void adreno_hwsched_issuecmds(struct adreno_device *adreno_dev)
 	spin_unlock(&device->submit_lock);
 
 	/* If the dispatcher is busy then schedule the work for later */
-	if (!mutex_trylock(&hwsched->mutex)) {
+	if (!kgsl_mutex_trylock(&hwsched->mutex)) {
 		_decrement_submit_now(device);
 		goto done;
 	}
@@ -1280,7 +1332,7 @@ static void adreno_hwsched_issuecmds(struct adreno_device *adreno_dev)
 		kgsl_mutex_unlock(&device->mutex);
 	}
 
-	mutex_unlock(&hwsched->mutex);
+	kgsl_mutex_unlock(&hwsched->mutex);
 	_decrement_submit_now(device);
 	return;
 
@@ -1443,11 +1495,14 @@ static int _queue_markerobj(struct adreno_device *adreno_dev,
 		return ret;
 
 	/*
-	 * See if we can fastpath this thing - if nothing is queued
-	 * and nothing is inflight retire without bothering the GPU
+	 * See if we can fastpath non-EOF markers - if nothing is queued
+	 * and nothing is inflight retire without bothering the GPU.
+	 * EOF markers must always be queued and eventually submitted.
 	 */
-	if (!drawctxt->queued && kgsl_check_timestamp(drawobj->device,
+	if (!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME) && !drawctxt->queued &&
+		kgsl_check_timestamp(drawobj->device,
 		drawobj->context, drawctxt->queued_timestamp)) {
+		drawctxt->queued_timestamp = *timestamp;
 		_retire_timestamp(drawobj);
 		return 1;
 	}
@@ -1459,6 +1514,13 @@ static int _queue_markerobj(struct adreno_device *adreno_dev,
 	 */
 	 markerobj->marker_timestamp = drawctxt->queued_timestamp;
 	 drawctxt->queued_timestamp = *timestamp;
+
+	/*
+	 * EOF marker objs must be submitted to the GPU. Set the SKIP bit to ensure
+	 * the dispatcher submits it as an NOP.
+	 */
+	if (drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME)
+		set_bit(CMDOBJ_SKIP, &markerobj->priv);
 
 	_queue_drawobj(drawctxt, drawobj);
 
@@ -1634,9 +1696,8 @@ static int adreno_hwsched_queue_cmds(struct kgsl_device_private *dev_priv,
 	/* Add the context to the dispatcher pending list */
 	if (_kgsl_context_get(&drawctxt->base)) {
 		trace_dispatch_queue_context(drawctxt);
-		llist_add(&job->node, &hwsched->jobs[drawctxt->base.priority]);
+		llist_add(&job->node, &hwsched->jobs[adreno_get_level(&drawctxt->base)]);
 		adreno_hwsched_issuecmds(adreno_dev);
-
 	} else
 		kmem_cache_free(jobs_cache, job);
 
@@ -1824,15 +1885,154 @@ static bool _ft_long_ib_detect_show(struct adreno_device *adreno_dev)
 	return adreno_dev->long_ib_detect;
 }
 
+static ssize_t ctx_pri_req_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "Format: <pid>#<ctxid>#<priority>#\n"
+		"Use ctxid=0 to update all contexts of the process.\n");
+}
+
+static int _ctx_pri_req_update_single(struct kgsl_device *device,
+		struct adreno_device *adreno_dev,
+		struct kgsl_context *context, u32 priority)
+{
+	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+	const struct adreno_hwsched_ops *hwsched_ops = adreno_dev->hwsched.hwsched_ops;
+	int ret;
+
+	ret = adreno_hwsched_ensure_gmem_for_priority(adreno_dev,
+			drawctxt, priority);
+	if (ret)
+		return ret;
+
+	if (hwsched_ops && hwsched_ops->context_priority_update) {
+		kgsl_mutex_lock(&device->mutex);
+		ret = hwsched_ops->context_priority_update(adreno_dev, context, priority);
+		kgsl_mutex_unlock(&device->mutex);
+	} else {
+		ret = -EOPNOTSUPP;
+	}
+
+	return ret;
+}
+
+static int _ctx_pri_req_update_all_for_pid(struct kgsl_device *device,
+		struct adreno_device *adreno_dev, struct pid *pid_s, u32 new_ctx_pri)
+{
+	struct kgsl_context *context;
+	int id, ret = 0;
+
+	read_lock(&device->context_lock);
+	idr_for_each_entry(&device->context_idr, context, id) {
+		if (context->proc_priv->pid != pid_s)
+			continue;
+		if (context->flags & KGSL_CONTEXT_LPAC)
+			continue;
+		if (!_kgsl_context_get(context))
+			continue;
+
+		read_unlock(&device->context_lock);
+
+		if (!ret)
+			ret = _ctx_pri_req_update_single(device, adreno_dev,
+					context, new_ctx_pri);
+		kgsl_context_put(context);
+
+		read_lock(&device->context_lock);
+	}
+	read_unlock(&device->context_lock);
+
+	return ret;
+}
+
+static ssize_t ctx_pri_req_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct kgsl_device *device = dev_get_drvdata(dev);
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	struct kgsl_context *context;
+	struct pid *pid_s;
+	struct pid *current_pid;
+	u32 pid, ctxid, priority;
+	int ret;
+
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_GMU_DYNAMIC_CTX_PRIORITY))
+		return -EOPNOTSUPP;
+
+	if (!gmu_core_capabilities_enabled(&KGSL_DEVICE(adreno_dev)->gmu_core.platform_caps,
+		FAC_DYNAMIC_CTX_PRI_UPDATE))
+		return -EOPNOTSUPP;
+
+	/*
+	 * Format: "pid#ctxid#priority#", e.g. "1020#5#3#"
+	 * Use ctxid=0 to update all contexts belonging to the given pid.
+	 */
+	if (sscanf(buf, "%u#%u#%u#", &pid, &ctxid, &priority) != 3)
+		return -EINVAL;
+
+	if (priority > (KGSL_CONTEXT_PRIORITY_MASK >>
+			KGSL_CONTEXT_PRIORITY_SHIFT))
+		return -EINVAL;
+
+	pid_s = find_get_pid((pid_t)pid);
+	if (!pid_s)
+		return -EINVAL;
+
+	/*
+	 * Unprivileged callers may only update contexts belonging to their
+	 * own process.
+	 */
+	if (!capable(CAP_SYS_ADMIN)) {
+		current_pid = get_task_pid(current->group_leader, PIDTYPE_PID);
+
+		if (current_pid != pid_s) {
+			put_pid(current_pid);
+			put_pid(pid_s);
+			return -EPERM;
+		}
+		put_pid(current_pid);
+	}
+
+	/* ctxid=0: update all contexts in the process */
+	if (ctxid == 0) {
+		ret = _ctx_pri_req_update_all_for_pid(device, adreno_dev,
+				pid_s, priority);
+		put_pid(pid_s);
+		return ret ? ret : (ssize_t)count;
+	}
+
+	/* Single-context path */
+	context = kgsl_context_get(device, ctxid);
+	if (!context) {
+		put_pid(pid_s);
+		return -EINVAL;
+	}
+
+	/* Reject if the context does not belong to the given pid. */
+	if (context->proc_priv->pid != pid_s) {
+		put_pid(pid_s);
+		ret = -EINVAL;
+		goto done;
+	}
+
+	put_pid(pid_s);
+	ret = _ctx_pri_req_update_single(device, adreno_dev, context, priority);
+done:
+	kgsl_context_put(context);
+	return ret ? ret : (ssize_t)count;
+}
+
 static ADRENO_SYSFS_BOOL(preemption);
 static ADRENO_SYSFS_RO_U32(preempt_count);
 static ADRENO_SYSFS_BOOL(ft_long_ib_detect);
+static ADRENO_SYSFS_CUSTOM(ctx_pri_req);
 
 static const struct attribute *_hwsched_attr_list[] = {
 	&adreno_attr_preemption.attr.attr,
 	&adreno_attr_preempt_count.attr.attr,
 	&adreno_attr_preempt_info.attr,
 	&adreno_attr_ft_long_ib_detect.attr.attr,
+	&adreno_attr_ctx_pri_req.attr,
 	NULL,
 };
 
@@ -2520,10 +2720,9 @@ static void adreno_hwsched_work(struct kthread_work *work)
 	struct adreno_hwsched *hwsched = &adreno_dev->hwsched;
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
-	mutex_lock(&hwsched->mutex);
-
+	kgsl_mutex_lock(&hwsched->mutex);
 	if (adreno_hwsched_do_fault(adreno_dev)) {
-		mutex_unlock(&hwsched->mutex);
+		kgsl_mutex_unlock(&hwsched->mutex);
 		return;
 	}
 
@@ -2542,16 +2741,110 @@ static void adreno_hwsched_work(struct kthread_work *work)
 	if (hwsched->inflight == 0) {
 		hwsched_power_down(adreno_dev);
 	} else {
-		kgsl_mutex_lock(&device->mutex);
-		kgsl_pwrscale_update(device);
+		if (device->host_based_dcvs) {
+			kgsl_mutex_lock(&device->mutex);
+			kgsl_pwrscale_update(device);
+			kgsl_mutex_unlock(&device->mutex);
+		}
 		kgsl_start_idle_timer(device);
-		kgsl_mutex_unlock(&device->mutex);
 	}
 
-	mutex_unlock(&hwsched->mutex);
+	kgsl_mutex_unlock(&hwsched->mutex);
 }
 
-static void adreno_hwsched_create_hw_fence(struct adreno_device *adreno_dev,
+#define DEADLINE_BOOST_DEBOUNCE_WINDOW_US    4000
+
+static void adreno_hwsched_hint_missed_deadline(struct kgsl_context *context, u32 timestamp,
+		ktime_t deadline)
+{
+	struct kgsl_device *device = context->device;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	const struct adreno_hwsched_ops *hwsched_ops = adreno_dev->hwsched.hwsched_ops;
+
+	/* Return early if fence deadline boost is not supported */
+	if (!hwsched_ops->notify_deadline_boost || !device->fence_deadline_boost)
+		return;
+
+	if (!deadline) {
+		ktime_t now = ktime_get();
+
+		/*
+		 * Ignore duplicate deadline boosts within a short period. We only want one
+		 * boost per frame in this path.
+		 */
+		if (ktime_us_delta(now, device->prev_deadline_ktime) <
+				DEADLINE_BOOST_DEBOUNCE_WINDOW_US)
+			return;
+
+		trace_kgsl_missed_deadline(context->id, timestamp, 0);
+		hwsched_ops->notify_deadline_boost(adreno_dev, context->id);
+		device->prev_deadline_ktime = now;
+	} else if (ktime_after(deadline, device->prev_missed_deadline)) {
+		/* Ignore multiple boosts for same deadline */
+		trace_kgsl_missed_deadline(context->id, timestamp, ktime_to_ns(deadline));
+		hwsched_ops->notify_deadline_boost(adreno_dev, context->id);
+		device->prev_missed_deadline = deadline;
+	}
+}
+
+static void adreno_hwsched_fence_deadline_work(struct kthread_work *work)
+{
+	struct kgsl_sync_fence *kfence = container_of(work, struct kgsl_sync_fence, deadline_work);
+	struct kgsl_sync_timeline *ktimeline = kfence->parent;
+	struct kgsl_context *context;
+	ktime_t deadline;
+	ktime_t signaled;
+	u32 timestamp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ktimeline->lock, flags);
+
+	context = ktimeline->context;
+	if (!_kgsl_context_get(context)) {
+		spin_unlock_irqrestore(&ktimeline->lock, flags);
+		dma_fence_put(&kfence->fence);
+		return;
+	}
+
+	/* Check if the context is valid */
+	if (kgsl_context_is_bad(context)) {
+		spin_unlock_irqrestore(&ktimeline->lock, flags);
+		dma_fence_put(&kfence->fence);
+		kgsl_context_put(context);
+		return;
+	}
+
+	/* Get the fence status */
+	deadline = kfence->deadline;
+	signaled = kfence->signaled;
+	timestamp = kfence->timestamp;
+
+	spin_unlock_irqrestore(&ktimeline->lock, flags);
+	dma_fence_put(&kfence->fence);
+
+	/* Apply the deadline boost if the fence did not meet the deadline */
+	if ((!signaled) || ktime_after(signaled, deadline))
+		adreno_hwsched_hint_missed_deadline(context, timestamp, deadline);
+
+	kgsl_context_put(context);
+}
+
+static enum hrtimer_restart adreno_hwsched_fence_deadline_timer(struct hrtimer *t)
+{
+	struct kgsl_sync_fence *kfence = kgsl_timer_container_of(kfence, t, deadline_timer);
+	struct kgsl_sync_timeline *ktimeline = kfence->parent;
+	struct kgsl_device *device = ktimeline->device;
+
+	dma_fence_get(&kfence->fence);
+
+	/* In case the work was not queued as it was already pending, put the fence back */
+	if (!kthread_queue_work(device->deadline_worker, &kfence->deadline_work))
+		dma_fence_put(&kfence->fence);
+
+	return HRTIMER_NORESTART;
+}
+
+static void adreno_hwsched_setup_fence(struct adreno_device *adreno_dev,
 	struct kgsl_sync_fence *kfence)
 {
 	struct kgsl_sync_timeline *ktimeline = kfence->parent;
@@ -2559,14 +2852,26 @@ static void adreno_hwsched_create_hw_fence(struct adreno_device *adreno_dev,
 	const struct adreno_hwsched_ops *hwsched_ops =
 				adreno_dev->hwsched.hwsched_ops;
 
-	if (!gmu_core_is_gmu_fencing_enabled(KGSL_DEVICE(adreno_dev)))
-		return;
-
-	/* Do not create a hardware backed fence, if this context is bad or going away */
+	/* Return early if the context is bad */
 	if (kgsl_context_is_bad(context))
 		return;
 
-	hwsched_ops->create_hw_fence(adreno_dev, kfence);
+	kthread_init_work(&kfence->deadline_work, adreno_hwsched_fence_deadline_work);
+
+#if (KERNEL_VERSION(6, 15, 0) > LINUX_VERSION_CODE)
+	hrtimer_init(&kfence->deadline_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	kfence->deadline_timer.function = adreno_hwsched_fence_deadline_timer;
+#else
+	hrtimer_setup(&kfence->deadline_timer, adreno_hwsched_fence_deadline_timer,
+			CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+#endif
+
+	if (!gmu_core_is_gmu_fencing_enabled(KGSL_DEVICE(adreno_dev)))
+		return;
+
+	/* If the fence is already signaled, skip the work to create a hw fence */
+	if (!dma_fence_is_signaled(&kfence->fence))
+		hwsched_ops->create_hw_fence(adreno_dev, kfence);
 }
 
 static int adreno_hwsched_setup_context(struct adreno_device *adreno_dev,
@@ -2579,7 +2884,7 @@ static const struct adreno_dispatch_ops hwsched_ops = {
 	.close = adreno_hwsched_dispatcher_close,
 	.queue_cmds = adreno_hwsched_queue_cmds,
 	.queue_context = adreno_hwsched_queue_context,
-	.create_hw_fence = adreno_hwsched_create_hw_fence,
+	.setup_fence = adreno_hwsched_setup_fence,
 	.setup_context = adreno_hwsched_setup_context,
 };
 
@@ -2621,13 +2926,13 @@ int adreno_hwsched_init(struct adreno_device *adreno_dev,
 	if (!hwsched->ctxt_bad)
 		return -ENOMEM;
 
-	adreno_dev->scheduler_worker = kthread_create_worker(0, "kgsl_hwsched");
+	adreno_dev->scheduler_worker = kgsl_kthread_run_worker(0, "kgsl_hwsched");
 	if (IS_ERR(adreno_dev->scheduler_worker)) {
 		kfree(hwsched->ctxt_bad);
 		return PTR_ERR(adreno_dev->scheduler_worker);
 	}
 
-	mutex_init(&hwsched->mutex);
+	kgsl_mutex_init(&hwsched->mutex);
 
 	kthread_init_work(&adreno_dev->scheduler_work, adreno_hwsched_work);
 
