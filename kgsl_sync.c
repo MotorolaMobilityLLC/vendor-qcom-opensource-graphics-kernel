@@ -167,7 +167,6 @@ static int _get_global_synx_mem_mapping(struct kgsl_device *device)
 	struct resource r;
 	int ret = 0;
 
-	dev_err(dev, "synx-memory-region mapping enter\n");
 	np = of_parse_phandle(dev->of_node, "synx-memory-region", 0);
 	if (!np) {
 		dev_err(dev, "synx-memory-region not found\n");
@@ -241,7 +240,7 @@ void kgsl_synx_deregister(struct kgsl_device *device, struct kgsl_memdesc *synx_
 	_kgsl_synx_session_deregister(kgsl_synx.synx_session, synx_md);
 }
 
-static int kgsl_synx_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+static int _synx_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
 	u32 handle = 0;
 	struct synx_import_params params = {
@@ -254,8 +253,7 @@ static int kgsl_synx_create(struct kgsl_device *device, struct kgsl_sync_fence *
 
 	ret = synx_import(kgsl_synx.synx_session, &params);
 	if (!ret) {
-		kfence->hw_handle = handle;
-		add_hw_fence(kfence);
+		kfence->synx_handle = handle;
 		return 0;
 	}
 
@@ -263,32 +261,84 @@ static int kgsl_synx_create(struct kgsl_device *device, struct kgsl_sync_fence *
 		dev_err(device->dev, "Failed to create ctx:%d ts:%d synx handle:%d\n",
 			kfence->context_id, kfence->timestamp, ret);
 
-	return -EINVAL;
+	kfence->synx_handle = 0;
+
+	return ret;
 }
 
-int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+static int _hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
-	struct synx_create_params params = {0};
+	u32 handle = 0;
+	struct synx_create_params params = {
+		.fence = &kfence->fence,
+		.h_synx = &handle,
+		.flags = SYNX_CREATE_DMA_FENCE,
+	};
 	int ret;
-
-	if (test_bit(GMU_HWSCHED_SYNX, &device->gmu_core.flags))
-		return kgsl_synx_create(device, kfence);
-
-	params.fence = &kfence->fence;
-	params.h_synx = (u32 *)&kfence->hw_handle;
-	params.flags = SYNX_CREATE_DMA_FENCE;
 
 	ret = synx_create(kgsl_synx.hw_fence_session, &params);
 	if (!ret) {
-		add_hw_fence(kfence);
+		kfence->hw_fence_handle = handle;
 		return 0;
 	}
+
+	kfence->hw_fence_handle = 0;
 
 	if (__ratelimit(&_rs))
 		dev_err(device->dev, "Failed to create ctx:%d ts:%d hardware fence:%d\n",
 			kfence->context_id, kfence->timestamp, ret);
 
-	return -EINVAL;
+	return ret;
+}
+
+static void _set_output_fence_type(struct kgsl_device *device, struct kgsl_context *context,
+	struct kgsl_sync_fence *kfence)
+{
+	bool hybrid = device->gmu_core.output_fence_type ==
+		(KGSL_OUTPUT_FENCE_TYPE_HW_FENCE | KGSL_OUTPUT_FENCE_TYPE_SYNX_FENCE);
+
+	/*
+	 * If both synx and hw fence type output fences are supported, then create hybrid output
+	 * fences for processes that require hybrid output fences. For all other processes, default
+	 * to hw fence type output fences
+	 */
+	if (hybrid && (!context->proc_priv->hybrid_output_fence))
+		kfence->fence_type = KGSL_OUTPUT_FENCE_TYPE_HW_FENCE;
+	else
+		kfence->fence_type = device->gmu_core.output_fence_type;
+}
+
+int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_context *context,
+	struct kgsl_sync_fence *kfence)
+{
+	int ret = 0;
+
+	_set_output_fence_type(device, context, kfence);
+
+	/* Return error if fencing got disabled in the meanwhile */
+	if (!kfence->fence_type)
+		return -EINVAL;
+
+	/*
+	 * If the fence type is hybrid, we must first create the hw fence handle, and then create
+	 * the synx handle
+	 */
+	if (kfence->fence_type & KGSL_OUTPUT_FENCE_TYPE_HW_FENCE) {
+		ret = _hw_fence_create(device, kfence);
+		if (ret)
+			goto done;
+	}
+
+	if (kfence->fence_type & KGSL_OUTPUT_FENCE_TYPE_SYNX_FENCE)
+		ret = _synx_create(device, kfence);
+
+done:
+	if (ret)
+		_hw_fence_destroy(kfence);
+	else
+		add_hw_fence(kfence);
+
+	return ret;
 }
 
 int kgsl_synx_import(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
@@ -326,35 +376,99 @@ void kgsl_synx_import_release(struct kgsl_device *device, u32 handle)
 			ret, handle);
 }
 
-int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
+static int _external_hw_fence_import(struct kgsl_device *device, struct dma_fence *fence,
+	u32 *hash_index)
 {
-	struct synx_import_params params;
 	u32 handle = 0;
+	struct synx_import_params params = {
+		.indv.fence = fence,
+		.type = SYNX_IMPORT_INDV_PARAMS,
+		.indv.new_h_synx = &handle,
+		.indv.flags = SYNX_IMPORT_DMA_FENCE,
+	};
 	int ret;
-
-	params.indv.fence = fence;
-	params.type = SYNX_IMPORT_INDV_PARAMS;
-	params.indv.new_h_synx = &handle;
-	params.indv.flags = SYNX_IMPORT_DMA_FENCE;
 
 	ret = synx_import(kgsl_synx.hw_fence_session, &params);
 	if (ret) {
 		dev_err_ratelimited(device->dev,
-			"Failed to add GMU as waiter ret:%d fence ctx:%llu ts:%llu\n",
-			ret, fence->context, fence->seqno);
+			"Failed to import fence ctx:%llu ts:%llu ret:%d\n",
+			fence->context, fence->seqno, ret);
 		return ret;
 	}
 
-	/* release reference held by synx_import */
+	/* release reference held by synx_import when importing as a hw fence client */
 	ret = synx_release(kgsl_synx.hw_fence_session, handle);
 	if (ret) {
 		dev_err_ratelimited(device->dev,
-			"Failed to release wait fences ret:%d fence ctx:%llu ts:%llu\n",
+			"Failed to release wait fence ret:%d fence ctx:%llu ts:%llu\n",
 			ret, fence->context, fence->seqno);
 	} else {
 		if (hash_index)
 			*hash_index = handle;
 	}
+
+	return ret;
+}
+
+static int _external_synx_fence_import(struct kgsl_device *device,
+	struct kgsl_drawobj_sync_input_fence *input_fence, u32 *hash_index)
+{
+	u32 handle = 0;
+	struct synx_import_params params = {
+		.indv.fence = input_fence->fence,
+		.type = SYNX_IMPORT_INDV_PARAMS,
+		.indv.new_h_synx = &handle,
+		.indv.flags = SYNX_IMPORT_DMA_FENCE | SYNX_IMPORT_GLOBAL_FENCE,
+	};
+	int ret;
+
+	ret = synx_import(kgsl_synx.synx_session, &params);
+	if (ret) {
+		dev_err_ratelimited(device->dev,
+			"Failed to import fence ctx:%llu ts:%llu ret:%d\n",
+			input_fence->fence->context, input_fence->fence->seqno, ret);
+		return ret;
+	}
+
+	if (hash_index)
+		*hash_index = handle;
+
+	input_fence->handle = handle;
+
+	return ret;
+}
+
+static void _set_input_fence_type(struct kgsl_device *device,
+	struct kgsl_drawobj_sync_input_fence *input_fence)
+{
+	bool hybrid = device->gmu_core.input_fence_type == (KGSL_INPUT_FENCE_TYPE_HW_FENCE |
+		KGSL_INPUT_FENCE_TYPE_SYNX_FENCE);
+
+	if (!hybrid) {
+		input_fence->fence_type = device->gmu_core.input_fence_type;
+		return;
+	}
+
+	/*
+	 * If both synx and hw fence type are enabled, then import based on the type of input fence
+	 */
+	if (kgsl_is_synx_hw_fence(input_fence->fence))
+		input_fence->fence_type = KGSL_INPUT_FENCE_TYPE_SYNX_FENCE;
+	else if (kgsl_is_synx_native_fence(input_fence->fence))
+		input_fence->fence_type = KGSL_INPUT_FENCE_TYPE_HW_FENCE;
+}
+
+int kgsl_external_fence_import(struct kgsl_device *device,
+	struct kgsl_drawobj_sync_input_fence *input_fence, u32 *hash_index)
+{
+	int ret = 0;
+
+	_set_input_fence_type(device, input_fence);
+
+	if (input_fence->fence_type  == KGSL_INPUT_FENCE_TYPE_SYNX_FENCE)
+		ret = _external_synx_fence_import(device, input_fence, hash_index);
+	else if (input_fence->fence_type == KGSL_INPUT_FENCE_TYPE_HW_FENCE)
+		ret = _external_hw_fence_import(device, input_fence->fence, hash_index);
 
 	return ret;
 }
@@ -388,13 +502,10 @@ bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, u32 pending_hw_
 
 static void _hw_fence_destroy(struct kgsl_sync_fence *kfence)
 {
-	if (!kfence->hw_handle)
-		return;
-
-	if (kgsl_synx.synx_session != NULL)
-		synx_release(kgsl_synx.synx_session, kfence->hw_handle);
-	else if (kgsl_synx.hw_fence_session != NULL)
-		synx_release(kgsl_synx.hw_fence_session, kfence->hw_handle);
+	if (kfence->hw_fence_handle)
+		synx_release(kgsl_synx.hw_fence_session, kfence->hw_fence_handle);
+	if (kfence->synx_handle)
+		synx_release(kgsl_synx.synx_session, kfence->synx_handle);
 }
 
 void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
@@ -403,13 +514,11 @@ void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fenc
 	WARN_RATELIMIT(!test_bit(GMU_SOCCP_VOTE_ON, &device->gmu_core.flags),
 		"signaling hw fence via cpu without soccp powered up\n");
 
-	if (test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &kfence->fence.flags) &&
-		(kgsl_synx.synx_session != NULL))
-		synx_signal(kgsl_synx.synx_session, (u32)kfence->hw_handle,
+	if (kfence->synx_handle)
+		synx_signal(kgsl_synx.synx_session, (u32)kfence->synx_handle,
 			SYNX_STATE_SIGNALED_SUCCESS);
-	else if (test_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &kfence->fence.flags) &&
-		(kgsl_synx.hw_fence_session != NULL))
-		synx_signal(kgsl_synx.hw_fence_session, (u32)kfence->hw_handle,
+	if (kfence->hw_fence_handle)
+		synx_signal(kgsl_synx.hw_fence_session, (u32)kfence->hw_fence_handle,
 			SYNX_STATE_SIGNALED_SUCCESS);
 }
 
@@ -425,7 +534,17 @@ static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
 		test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags) || is_kgsl_fence(fence);
 }
 
-#else
+bool kgsl_is_synx_hw_fence(struct dma_fence *fence)
+{
+	return test_bit(SYNX_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+}
+
+bool kgsl_is_synx_native_fence(struct dma_fence *fence)
+{
+	return test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+}
+
+#elif IS_ENABLED(CONFIG_QTI_HW_FENCE)
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <msm_hw_fence.h>
 #else
@@ -492,7 +611,7 @@ int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfe
 {
 	struct msm_hw_fence_create_params params = {
 		.fence = &kfence->fence,
-		.handle = &kfence->hw_handle,
+		.handle = &kfence->hw_fence_handle,
 	};
 	int ret;
 
@@ -509,16 +628,17 @@ int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfe
 	return 0;
 }
 
-int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
+int kgsl_external_fence_import(struct kgsl_device *device,
+	struct kgsl_drawobj_sync_input_fence *input_fence, u32 *hash_index)
 {
 	u64 handle = 0;
-	int ret = msm_hw_fence_wait_update_v2(kgsl_msm_hw_fence.handle, &fence, &handle, NULL, 1,
-			true);
+	int ret = msm_hw_fence_wait_update_v2(kgsl_msm_hw_fence.handle, &input_fence->fence,
+			&handle, NULL, 1, true);
 
 	if (ret)
 		dev_err_ratelimited(device->dev,
-			"Failed to add GMU as waiter ret:%d fence ctx:%llu ts:%llu\n",
-			ret, fence->context, fence->seqno);
+			"Failed to import external fence ctx:%llu ts:%llu ret:%d\n",
+			ret, input_fence->fence->context, input_fence->fence->seqno);
 	else {
 		if (hash_index)
 			*hash_index = (u32)handle;
@@ -562,7 +682,7 @@ static void _hw_fence_destroy(struct kgsl_sync_fence *kfence)
 #define IPCC_GPU_PHYS_ID 4
 void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
 {
-	int ret = msm_hw_fence_update_txq(kgsl_msm_hw_fence.handle, kfence->hw_handle,
+	int ret = msm_hw_fence_update_txq(kgsl_msm_hw_fence.handle, kfence->hw_fence_handle,
 				0, 0);
 	if (ret) {
 		dev_err_ratelimited(device->dev,
@@ -583,6 +703,11 @@ bool kgsl_hw_fence_signaled(struct dma_fence *fence)
 static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
 {
 	return test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+}
+
+#else
+static void _hw_fence_destroy(struct kgsl_sync_fence *kfence)
+{
 }
 
 #endif
@@ -1147,7 +1272,7 @@ void kgsl_hw_fence_put(struct kgsl_sync_fence *kfence)
 static void _kgsl_populate_hw_fence(struct kgsl_drawobj_sync_event *event, struct dma_fence *fence)
 {
 	struct kgsl_drawobj_sync *syncobj = event->syncobj;
-	struct kgsl_drawobj_sync_hw_fence *hw_fence;
+	struct kgsl_drawobj_sync_input_fence *input_fence;
 	struct kgsl_device *device = event->device;
 	u32 max_hw_fence = device->max_syncobj_hw_fence_count;
 
@@ -1169,17 +1294,21 @@ static void _kgsl_populate_hw_fence(struct kgsl_drawobj_sync_event *event, struc
 		return;
 	}
 
-	hw_fence = kmem_cache_zalloc(device->syncobj_hw_fence_cache, GFP_KERNEL);
-	if (!hw_fence) {
+	input_fence = kmem_cache_zalloc(device->syncobj_hw_fence_cache, GFP_KERNEL);
+	if (!input_fence) {
 		set_bit(KGSL_SYNCOBJ_SW, &syncobj->flags);
 		return;
 	}
 
 	syncobj->num_hw_fence++;
-	hw_fence->fence = fence;
-	hw_fence->handle = INVALID_HW_FENCE_HANDLE;
-	INIT_LIST_HEAD(&hw_fence->node);
-	list_add_tail(&hw_fence->node, &syncobj->hw_fence_list);
+	input_fence->fence = fence;
+	input_fence->handle = 0;
+	INIT_LIST_HEAD(&input_fence->node);
+	list_add_tail(&input_fence->node, &syncobj->hw_fence_list);
+
+	/* Make sure all output fences for this process are hybrid fences */
+	if (kgsl_is_synx_native_fence(fence))
+		syncobj->base.context->proc_priv->hybrid_output_fence = true;
 }
 
 static void kgsl_syncsource_fence_value_str(struct dma_fence *fence, char *str, int size)

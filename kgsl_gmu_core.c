@@ -991,6 +991,15 @@ static void stream_trace_data(struct kgsl_device *device, struct gmu_trace_packe
 			data->last_ts, pkt->ticks);
 		break;
 		}
+	case GMU_TRACE_SPEL_CAP_PWRLEVEL: {
+		struct trace_spel_cap_pwrlevel *data =
+				(struct trace_spel_cap_pwrlevel *)pkt->payload;
+		struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+
+		trace_adreno_spel_cap_pwrlevel(pkt->ticks, data->pwrlevel,
+			pwr->pwrlevels[data->pwrlevel].gpu_freq);
+		break;
+		}
 	default: {
 		char str[64];
 
@@ -1592,4 +1601,19 @@ bool gmu_core_is_gmu_fencing_enabled(struct kgsl_device *device)
 {
 	return test_bit(GMU_HWSCHED_HW_FENCE, &device->gmu_core.flags) ||
 	test_bit(GMU_HWSCHED_SYNX, &device->gmu_core.flags);
+}
+
+void gmu_core_set_fence_type(struct kgsl_device *device)
+{
+	device->gmu_core.input_fence_type = 0;
+	device->gmu_core.output_fence_type = 0;
+
+	if (test_bit(GMU_HWSCHED_HW_FENCE, &device->gmu_core.flags)) {
+		device->gmu_core.input_fence_type |= KGSL_INPUT_FENCE_TYPE_HW_FENCE;
+		device->gmu_core.output_fence_type |= KGSL_OUTPUT_FENCE_TYPE_HW_FENCE;
+	}
+	if (test_bit(GMU_HWSCHED_SYNX, &device->gmu_core.flags)) {
+		device->gmu_core.input_fence_type |= KGSL_INPUT_FENCE_TYPE_SYNX_FENCE;
+		device->gmu_core.output_fence_type |= KGSL_OUTPUT_FENCE_TYPE_SYNX_FENCE;
+	}
 }

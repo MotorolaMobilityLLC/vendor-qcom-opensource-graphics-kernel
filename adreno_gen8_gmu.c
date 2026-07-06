@@ -2511,6 +2511,8 @@ static int gen8_boot(struct adreno_device *adreno_dev)
 	bool bcl_state = adreno_dev->bcl_enabled;
 	int ret;
 
+	adreno_dev->adreno_err_code = 0;
+
 	if (WARN_ON(test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags)))
 		return 0;
 
@@ -2565,6 +2567,8 @@ static int gen8_first_boot(struct adreno_device *adreno_dev)
 
 		return 0;
 	}
+
+	adreno_dev->adreno_err_code = 0;
 
 	ret = gen8_ringbuffer_init(adreno_dev);
 	if (ret)
@@ -2958,6 +2962,10 @@ int gen8_gmu_device_probe(struct platform_device *pdev,
 	INIT_WORK(&device->idle_check_ws, gmu_idle_check);
 
 	timer_setup(&device->idle_timer, gmu_idle_timer, 0);
+
+	/* Notify userspace to explicitly apply correct policies */
+	if (gmu_core_isenabled(device))
+		kobject_uevent(&GMU_PDEV_DEV(device)->kobj, KOBJ_ADD);
 
 	return 0;
 }

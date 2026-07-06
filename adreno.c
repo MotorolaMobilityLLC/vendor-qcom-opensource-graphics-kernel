@@ -1378,6 +1378,7 @@ static void adreno_setup_device(struct adreno_device *adreno_dev)
 	mutex_init(&adreno_dev->dev.file_mutex);
 	mutex_init(&adreno_dev->fault_recovery_mutex);
 	mutex_init(&adreno_dev->dcvs_tuning_mutex);
+	mutex_init(&adreno_dev->dev.fault_report_mutex);
 	INIT_LIST_HEAD(&adreno_dev->dev.globals);
 
 	/* Set the fault tolerance policy to replay, skip, throttle */
@@ -1497,6 +1498,42 @@ static int adreno_pm_notifier(struct notifier_block *nb, unsigned long event, vo
 	return NOTIFY_DONE;
 }
 
+static int adreno_read_speed_bin(struct platform_device *pdev, struct adreno_device *adreno_dev)
+{
+	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+	int status = -EOPNOTSUPP;
+
+	if (gpudev->get_speed_bin)
+		status = gpudev->get_speed_bin(adreno_dev);
+
+	if (status < 0)
+		status = adreno_read_fuse(pdev, "speed_bin");
+
+	return status;
+}
+
+static int adreno_regmap_init(struct platform_device *pdev, struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	int status;
+
+	status = kgsl_regmap_init(pdev, &device->regmap, "kgsl_3d0_reg_memory",
+		&adreno_regmap_ops, device);
+	if (status)
+		return status;
+
+	/* Add CX_DBGC block to the regmap */
+	kgsl_regmap_add_region(&device->regmap, pdev, "cx_dbgc", NULL, NULL);
+
+	/* Probe for the optional CX_MISC block */
+	kgsl_regmap_add_region(&device->regmap, pdev, "cx_misc", NULL, NULL);
+
+	if (kgsl_regmap_add_region(&device->regmap, pdev, "isense_cntl", NULL, NULL) == 0)
+		adreno_dev->isense_reg_mapped = true;
+
+	return 0;
+}
+
 int adreno_device_probe(struct platform_device *pdev,
 		struct adreno_device *adreno_dev)
 {
@@ -1517,7 +1554,11 @@ int adreno_device_probe(struct platform_device *pdev,
 
 	adreno_update_soc_hw_revision_quirks(adreno_dev, pdev);
 
-	status = adreno_read_fuse(pdev, "speed_bin");
+	status = adreno_regmap_init(pdev, adreno_dev);
+	if (status)
+		goto err;
+
+	status = adreno_read_speed_bin(pdev, adreno_dev);
 	if (status < 0)
 		goto err;
 
@@ -1550,11 +1591,6 @@ int adreno_device_probe(struct platform_device *pdev,
 	status = kgsl_bus_init(device, pdev);
 	if (status)
 		goto err;
-
-	status = kgsl_regmap_init(pdev, &device->regmap, "kgsl_3d0_reg_memory",
-		&adreno_regmap_ops, device);
-	if (status)
-		goto err_bus_close;
 
 	/*
 	 * The SMMU APIs use unsigned long for virtual addresses which means
@@ -1633,15 +1669,6 @@ int adreno_device_probe(struct platform_device *pdev,
 		goto err_unbind;
 
 	adreno_fence_trace_array_init(device);
-
-	/* Add CX_DBGC block to the regmap*/
-	kgsl_regmap_add_region(&device->regmap, pdev, "cx_dbgc", NULL, NULL);
-
-	/* Probe for the optional CX_MISC block */
-	kgsl_regmap_add_region(&device->regmap, pdev, "cx_misc", NULL, NULL);
-
-	if (kgsl_regmap_add_region(&device->regmap, pdev, "isense_cntl", NULL, NULL) == 0)
-		adreno_dev->isense_reg_mapped = true;
 
 	/* Allocate the memstore for storing timestamps and other useful info */
 
@@ -4139,6 +4166,18 @@ static bool adreno_is_first_boot_done(struct kgsl_device *device)
 	return test_bit(ADRENO_DEVICE_FIRST_BOOT_DONE, &adreno_dev->priv);
 }
 
+static bool adreno_context_is_guilty(struct kgsl_context *context)
+{
+	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(context->device);
+	const struct adreno_dispatch_ops *dispatch_ops = adreno_dev->dispatch_ops;
+
+	if (dispatch_ops && dispatch_ops->context_is_guilty)
+		return dispatch_ops->context_is_guilty(drawctxt);
+
+	return false;
+}
+
 static const struct kgsl_functable adreno_functable = {
 	/* Mandatory functions */
 	.check_idle = adreno_check_idle,
@@ -4184,6 +4223,7 @@ static const struct kgsl_functable adreno_functable = {
 	.set_thermal_index = adreno_set_thermal_index,
 	.alloc_dcvs_profile_memory = adreno_alloc_dcvs_profile_memory,
 	.is_first_boot_done = adreno_is_first_boot_done,
+	.context_is_guilty = adreno_context_is_guilty,
 };
 
 static const struct component_master_ops adreno_ops = {

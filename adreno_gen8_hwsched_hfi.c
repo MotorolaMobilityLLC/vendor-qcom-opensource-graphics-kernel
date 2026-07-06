@@ -5,8 +5,6 @@
  */
 
 #include <linux/iommu.h>
-#include <synx_interop.h>
-
 #include "adreno.h"
 #include "adreno_gen8.h"
 #include "adreno_gen8_hwsched.h"
@@ -17,8 +15,10 @@
 #include "kgsl_eventlog.h"
 #include "kgsl_gmu_core.h"
 #include "kgsl_pwrctrl.h"
+#include "kgsl_snapshot.h"
 #include "kgsl_timeline.h"
 #include "kgsl_util.h"
+#include "kgsl_sync.h"
 
 #define HFI_QUEUE_MAX (HFI_QUEUE_DEFAULT_CNT)
 
@@ -270,6 +270,8 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 {
 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
+	/* Default to CP_HW_ERROR and update for non-CP errors */
+	u32 adreno_err_code = SNAPSHOT_ERROR_CP_HW_ERROR;
 
 	/* Return false for non fatal errors */
 	if (adreno_hwsched_log_nonfatal_gpu_fault(adreno_dev, gmu_pdev_dev, cmd->error))
@@ -277,9 +279,16 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 
 	switch (cmd->error) {
 	case GMU_GPU_HW_HANG:
+		/*
+		 * A GPU page fault may eventually cause the HW hang interrupt to be sent to GMU.
+		 * In such cases, do not overwrite the original GPU page fault error code.
+		 */
+		adreno_err_code = (adreno_dev->adreno_err_code == SNAPSHOT_ERROR_GPU_PAGE_FAULT) ?
+				SNAPSHOT_ERROR_GPU_PAGE_FAULT : SNAPSHOT_ERROR_HW_HANG_DETECTED;
 		dev_crit_ratelimited(gmu_pdev_dev, "MISC: GPU hang detected\n");
 		break;
 	case GMU_GPU_SW_HANG:
+		adreno_err_code = SNAPSHOT_ERROR_SW_TIMEOUT;
 		dev_crit_ratelimited(gmu_pdev_dev, "gpu timeout ctx %u ts %u\n",
 			cmd->gc.ctxt_id, cmd->gc.ts);
 		break;
@@ -314,6 +323,7 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 	case GMU_GPU_PREEMPT_TIMEOUT: {
 		u32 cur, next, cur_rptr, cur_wptr, next_rptr, next_wptr;
 
+		adreno_err_code = SNAPSHOT_ERROR_PREEMPTION_FAULT;
 		cur = gen8_hwsched_lookup_key_value(adreno_dev,
 			PAYLOAD_PREEMPT_TIMEOUT, KEY_PREEMPT_TIMEOUT_CUR_RB_ID);
 		next = gen8_hwsched_lookup_key_value(adreno_dev,
@@ -330,6 +340,7 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 		}
 		break;
 	case GMU_CP_GPC_ERROR:
+		adreno_err_code = SNAPSHOT_ERROR_GPC_ERROR;
 		dev_crit_ratelimited(gmu_pdev_dev, "RBBM: GPC error\n");
 		break;
 	case GMU_CP_BV_OPCODE_ERROR:
@@ -542,30 +553,10 @@ static bool log_gpu_fault(struct adreno_device *adreno_dev)
 		break;
 	}
 
+	adreno_dev->adreno_err_code = adreno_err_code;
+
 	/* Return true for fatal errors to perform recovery sequence */
 	return true;
-}
-
-static bool is_queue_empty(struct adreno_device *adreno_dev, u32 queue_idx)
-{
-	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
-	struct kgsl_memdesc *mem_addr = gmu->hfi.hfi_mem;
-	struct hfi_queue_table *tbl = mem_addr->hostptr;
-	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
-
-	if (hdr->status == HFI_QUEUE_STATUS_DISABLED)
-		return true;
-
-	if (hdr->read_index == hdr->write_index)
-		return true;
-
-	/*
-	 * This is to ensure that the queue is not read speculatively before the queue empty
-	 * condition is evaluated
-	 */
-	rmb();
-
-	return false;
 }
 
 static u32 peek_next_header(struct adreno_device *adreno_dev, struct gen8_gmu_device *gmu,
@@ -576,7 +567,7 @@ static u32 peek_next_header(struct adreno_device *adreno_dev, struct gen8_gmu_de
 	struct hfi_queue_header *hdr = &tbl->qhdr[queue_idx];
 	u32 *queue;
 
-	if (is_queue_empty(adreno_dev, queue_idx))
+	if (adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, queue_idx))
 		return 0;
 
 	queue = HOST_QUEUE_START_ADDR(mem_addr, queue_idx);
@@ -639,7 +630,7 @@ static void gen8_syncobj_query_reply(struct adreno_device *adreno_dev,
 	int i = 0;
 	struct kgsl_drawobj_sync *syncobj = SYNCOBJ(drawobj);
 	const struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(adreno_dev);
-	struct kgsl_drawobj_sync_hw_fence *hw_fence;
+	struct kgsl_drawobj_sync_input_fence *hw_fence;
 
 	list_for_each_entry(hw_fence, &syncobj->hw_fence_list, node) {
 		struct dma_fence *fence = hw_fence->fence;
@@ -1197,7 +1188,10 @@ static void gen8_hwsched_process_dbgq(struct adreno_device *adreno_dev, bool lim
 	u32 rcvd[MAX_RCVD_SIZE];
 	bool recovery = false;
 
-	while (gen8_hfi_queue_read(gmu, HFI_DBG_ID, rcvd, sizeof(rcvd)) > 0) {
+	while (!adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_DBG_ID)) {
+
+		if (gen8_hfi_queue_read(gmu, HFI_DBG_ID, rcvd, sizeof(rcvd)) < 0)
+			break;
 
 		if (MSG_HDR_GET_ID(rcvd[0]) == F2H_MSG_ERR) {
 			adreno_gen8_receive_err_req(gmu, rcvd);
@@ -1530,6 +1524,10 @@ poll:
 	case F2H_MSG_PROCESS_TRACE:
 		rc = 0;
 		gmu_core_process_trace_data(device, GMU_PDEV_DEV(device), &device->gmu_core.trace);
+		if (!IS_ERR_OR_NULL(device->gmu_core.spel_trace.md)) {
+			gmu_core_process_trace_data(device, GMU_PDEV_DEV(device),
+				&device->gmu_core.spel_trace);
+		}
 		break;
 	case F2H_MSG_PLATFORM_LA:
 		rc = gen8_hwsched_process_f2h_platform_msg(adreno_dev, rcvd);
@@ -1867,6 +1865,15 @@ static int gen8_hfi_send_fast_context_destroy_feature_ctrl(struct adreno_device 
 		set_bit(ADRENO_DEVICE_FAST_CONTEXT_DESTROY, &adreno_dev->priv);
 
 	return ret;
+}
+
+static int gen8_hfi_send_tdcvs_feature_ctrl(struct adreno_device *adreno_dev)
+{
+	if (!ADRENO_FEATURE(adreno_dev, ADRENO_TDCVS))
+		return 0;
+
+	return gen8_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_TDCVS, adreno_dev->tdcvs_enable,
+		adreno_dev->tdcvs_data);
 }
 
 static void gen8_spin_idle_debug_lpac(struct adreno_device *adreno_dev,
@@ -2710,6 +2717,40 @@ static int gen8_allocate_pwr_limits_trace_buf(struct adreno_device *adreno_dev)
 			device->gmu_core.pwr_limits_trace.md->gmuaddr);
 }
 
+static int gen8_allocate_spel_trace_buf(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
+	struct kgsl_gmu_spel *spel = &device->gmu_core.spel;
+	int ret;
+
+	/* Do not allocate if SPEL feature is disabled */
+	if (!spel->enabled)
+		return 0;
+
+	if (device->gmu_core.spel_trace.md)
+		return 0;
+
+	device->gmu_core.spel_trace.md = gmu_core_reserve_kernel_block(device, 0,
+				GMU_TRACE_SIZE, GMU_NONCACHED_KERNEL, 0);
+
+	if (IS_ERR_OR_NULL(device->gmu_core.spel_trace.md)) {
+		ret = PTR_ERR(device->gmu_core.spel_trace.md);
+		if (!ret)
+			ret = -ENOMEM;
+
+		dev_err(gmu_pdev_dev, "GMU SPEL trace buf allocation failed: %d\n", ret);
+		device->gmu_core.spel_trace.md = NULL;
+		return ret;
+	}
+
+	gmu_core_trace_header_init(&device->gmu_core.spel_trace,
+		TRACE_LOGTYPE_POWER_BUDGETING, TRACE_MODE_FREERUN);
+
+	return gmu_core_set_vrb_register(device->gmu_core.vrb, VRB_SPEL_TRACE_BUFFER_ADDR_IDX,
+			device->gmu_core.spel_trace.md->gmuaddr);
+}
+
 static int gen8_hfi_send_spel_feature_ctrl(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -2719,7 +2760,7 @@ static int gen8_hfi_send_spel_feature_ctrl(struct adreno_device *adreno_dev)
 	struct hfi_msg_platform msg;
 	int ret;
 
-	if (!spel->enabled)
+	if (!spel->handshake_done || !spel->enabled)
 		return 0;
 
 	ret = CMD_MSG_HDR(msg, H2F_MSG_PLATFORM_LA);
@@ -2937,6 +2978,10 @@ static int gen8_hwsched_feature_ctrl(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
+	ret = gen8_hfi_send_tdcvs_feature_ctrl(adreno_dev);
+	if (ret)
+		goto err;
+
 	if (adreno_dev->dcvs_profile_enabled) {
 		ret = gen8_hfi_send_feature_ctrl(adreno_dev, HFI_FEATURE_DCVS_PROFILE, 1, 0);
 		if (ret)
@@ -2987,6 +3032,10 @@ int gen8_hwsched_hfi_start(struct adreno_device *adreno_dev)
 		goto err;
 
 	ret = gen8_allocate_pwr_limits_trace_buf(adreno_dev);
+	if (ret)
+		goto err;
+
+	ret = gen8_allocate_spel_trace_buf(adreno_dev);
 	if (ret)
 		goto err;
 
@@ -3163,16 +3212,20 @@ static int hfi_f2h_main(void *arg)
 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 
 	while (!kthread_should_stop()) {
 		wait_event_interruptible(hfi->f2h_wq, kthread_should_stop() ||
 			/* If msgq irq is enabled and msgq has messages to process */
 			(((hfi->irq_mask & HFI_IRQ_MSGQ_MASK) &&
-			  !is_queue_empty(adreno_dev, HFI_MSG_ID)) ||
+			  !adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_MSG_ID)) ||
 			 /* Trace buffer has messages to process */
 			 !gmu_core_is_trace_empty(device->gmu_core.trace.md->hostptr) ||
+			 /* SPEL Trace buffer has messages to process */
+			 (!IS_ERR_OR_NULL(device->gmu_core.spel_trace.md) &&
+			  !gmu_core_is_trace_empty(device->gmu_core.spel_trace.md->hostptr)) ||
 			 /* Dbgq has messages to process */
-			 !is_queue_empty(adreno_dev, HFI_DBG_ID)));
+			 !adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_DBG_ID)));
 
 		if (kthread_should_stop())
 			break;
@@ -3180,6 +3233,10 @@ static int hfi_f2h_main(void *arg)
 		gen8_hwsched_process_msgq(adreno_dev);
 		gmu_core_process_trace_data(KGSL_DEVICE(adreno_dev),
 				gmu_pdev_dev, &device->gmu_core.trace);
+		if (!IS_ERR_OR_NULL(device->gmu_core.spel_trace.md)) {
+			gmu_core_process_trace_data(KGSL_DEVICE(adreno_dev),
+					gmu_pdev_dev, &device->gmu_core.spel_trace);
+		}
 		gen8_hwsched_process_dbgq(adreno_dev, true);
 	}
 
@@ -3521,7 +3578,7 @@ static u32 get_irq_bit(struct adreno_device *adreno_dev, struct kgsl_context *co
 	return 0;
 }
 
-static bool _is_kgsl_hw_fence_signaled(struct kgsl_drawobj_sync_hw_fence *hw_fence)
+static bool _is_kgsl_hw_fence_signaled(struct kgsl_drawobj_sync_input_fence *hw_fence)
 {
 	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)hw_fence->fence;
 	struct kgsl_sync_timeline *ktimeline = kfence->parent;
@@ -3539,7 +3596,7 @@ static bool _is_kgsl_hw_fence_signaled(struct kgsl_drawobj_sync_hw_fence *hw_fen
 	return false;
 }
 
-static void populate_kgsl_fence(struct kgsl_drawobj_sync_hw_fence *hw_fence,
+static void populate_kgsl_fence(struct kgsl_drawobj_sync_input_fence *hw_fence,
 	struct hfi_syncobj *obj)
 {
 	struct kgsl_sync_fence *kfence = (struct kgsl_sync_fence *)hw_fence->fence;
@@ -3569,7 +3626,7 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
 	struct kgsl_drawobj_sync *syncobj = SYNCOBJ(drawobj);
 	struct hfi_submit_syncobj *cmd;
 	struct hfi_syncobj *obj = NULL;
-	struct kgsl_drawobj_sync_hw_fence *hw_fence;
+	struct kgsl_drawobj_sync_input_fence *hw_fence;
 	int ret;
 
 	/* Add hfi_syncobj struct for sync object */
@@ -3774,18 +3831,21 @@ static inline int setup_hw_fence_info_cmd(struct adreno_device *adreno_dev,
 	if (ret)
 		return ret;
 
-	ret = kgsl_hw_fence_create(device, kfence);
+	ret = kgsl_hw_fence_create(device, &entry->drawctxt->base, kfence);
 	if (ret)
 		return ret;
 
-	if (test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &kfence->fence.flags))
+	/* Send synx handle to GMU if this is a synx/hybrid handle */
+	if (kfence->synx_handle) {
 		entry->cmd.flags |= HW_FENCE_FLAG_SYNX_HANDLE;
+		entry->cmd.hash_index = kfence->synx_handle;
+	} else {
+		entry->cmd.hash_index = kfence->hw_fence_handle;
+	}
 
 	entry->cmd.gmu_ctxt_id = entry->drawctxt->base.id;
 	entry->cmd.ctxt_id = kfence->fence.context;
 	entry->cmd.ts = kfence->fence.seqno;
-
-	entry->cmd.hash_index = kfence->hw_handle;
 
 	return 0;
 }

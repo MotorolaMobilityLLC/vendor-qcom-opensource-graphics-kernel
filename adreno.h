@@ -205,6 +205,8 @@
 #define ADRENO_GMU_THINMEM_CFG BIT_ULL(35)
 /* Enable dynamic context priority (RB migration) */
 #define ADRENO_GMU_DYNAMIC_CTX_PRIORITY BIT_ULL(36)
+/* Enable TDCVS via GMU */
+#define ADRENO_TDCVS BIT_ULL(37)
 
 /*
  * Adreno GPU quirks - control bits for various workarounds
@@ -630,6 +632,8 @@ struct adreno_dispatch_ops {
 			struct adreno_context *drawctxt);
 	/* @setup_fence: Setup a fence */
 	void (*setup_fence)(struct adreno_device *adreno_dev, struct kgsl_sync_fence *kfence);
+	/* @context_is_guilty: Check if the context is guilty for the fault */
+	bool (*context_is_guilty)(struct adreno_context *drawctxt);
 };
 
 /**
@@ -928,6 +932,12 @@ struct adreno_device {
 	u32 viz_flush_draw_count;
 	/** @viz_flush_prim_count: Prim count to flush visibility stream **/
 	u32 viz_flush_prim_count;
+	/** @adreno_err_code: Error code to be dumped on snapshot */
+	u32 adreno_err_code;
+	/** @tdcvs_enable: Value of TDCVS enable from debugfs */
+	u32 tdcvs_enable;
+	/** @tdcvs_data: Value of TDCVS data from debugfs */
+	u32 tdcvs_data;
 };
 
 /* Time to wait for suspend recovery gate to complete */
@@ -1178,6 +1188,8 @@ struct adreno_gpudev {
 	void (*release_cp_semaphore)(struct adreno_device *adreno_dev);
 	/** @get_gmem_size: Return the GMEM size */
 	u32 (*get_gmem_size)(struct adreno_device *adreno_dev);
+	/** @get_speed_bin: Return the GPU speed bin */
+	int (*get_speed_bin)(struct adreno_device *adreno_dev);
 };
 
 /**

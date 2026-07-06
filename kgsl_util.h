@@ -69,6 +69,10 @@
  * Request TZ to program tsense measurement to a large period
  */
 #define GPU_TSENSE_MEASURE_DEFAULT_DISABLE BIT(4)
+/**
+ * Request TZ to set up GPU registers at probe time
+ */
+#define GPU_PROBE BIT(5)
 
 struct regulator;
 struct clk_bulk_data;
@@ -198,6 +202,19 @@ int kgsl_zap_shader_load(struct device *dev, const char *name);
  * Return: 0 on success or negative on failure
  */
 int kgsl_zap_shader_unload(struct device *dev);
+
+/**
+ * kgsl_get_resource_address_size - Get a resource's address and size
+ * @device: Pointer to the kgsl device
+ * @pdev: Pointer to the platform device
+ * #resource: Resource name
+ * address: Pointer to store resource address in
+ * @size: Pointer to store resource size in
+ *
+ * Return: 0 on success or negative error on failure
+ */
+int kgsl_get_resource_address_size(struct kgsl_device *device, struct platform_device *pdev,
+	const char *resource, uint64_t *address, uint64_t *size);
 
 #if IS_ENABLED(CONFIG_QCOM_VA_MINIDUMP)
 /**

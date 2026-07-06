@@ -255,6 +255,7 @@ static void gen8_hwsched_init_spel_config(struct adreno_device *adreno_dev)
 	struct gmu_core_device *gmu = &device->gmu_core;
 	struct kgsl_gmu_spel *spel = &gmu->spel;
 
+	spel->enabled = false;
 	memset(spel->config, 0, sizeof(spel->config));
 	spel->config[0] |= FIELD_PREP(GMU_PWR_BUDGET_DYN_EN, 1);
 	spel->config[0] |= FIELD_PREP(GMU_PWR_BUDGET_LKG_EN, 1);
@@ -266,6 +267,14 @@ static void gen8_hwsched_init_spel_config(struct adreno_device *adreno_dev)
 	spel->config[0] |= FIELD_PREP(GMU_PWR_BUDGET_LONG_DESIRED_PWR_EN, 1);
 	spel->config[0] |= FIELD_PREP(GMU_PWR_BUDGET_CDYN_HIST_EN, 1);
 	spel->config[0] |= FIELD_PREP(GMU_PWR_BUDGET_MIN_PERF_LEVEL, 1);
+	spel->config[2] |= FIELD_PREP(GMU_PWR_BUDGET_NUM_SAMPLES, 5);
+	spel->config[2] |= FIELD_PREP(GMU_PWR_BUDGET_CDYN_SCALE_FACTOR_EN, 1);
+	spel->config[2] |= FIELD_PREP(GMU_PWR_BUDGET_NUM_SAMPLES_2, 10);
+	spel->config[3] |= FIELD_PREP(GMU_PWR_BUDGET_FORCED_TIME_CONST_MUL_1, 1);
+	spel->config[3] |= FIELD_PREP(GMU_PWR_BUDGET_FORCED_TIME_CONST_MUL_2, 26);
+	spel->config[3] |= FIELD_PREP(GMU_PWR_BUDGET_SKIP_DELAYED_GX_VOTE, 1);
+	spel->config[5] |= FIELD_PREP(GMU_PWR_BUDGET_FORCED_LONG_TIME_CONST, 46);
+	spel->config[6] |= FIELD_PREP(GMU_PWR_BUDGET_FORCED_SHORT_BUDGET, 0xFFFFFF);
 }
 
 /* Register offsets within the SPEL_APPS_CONFIG region */
@@ -314,7 +323,18 @@ static void gen8_hwsched_spel_handshake(struct adreno_device *adreno_dev)
 	}
 
 	gen8_hwsched_init_spel_config(adreno_dev);
-	spel->enabled = true;
+	spel->handshake_done = true;
+}
+
+static int _populate_ipcc_vrb_size(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	u64 addr = 0, size = 0;
+
+	if (kgsl_get_resource_address_size(device, GMU_PDEV(device), "qcom,ipc-core", &addr, &size))
+		return 0;
+
+	return gmu_core_set_vrb_register(device->gmu_core.vrb, VRB_IPCC_SIZE_BYTES, size);
 }
 
 static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
@@ -375,6 +395,10 @@ static int gen8_hwsched_gmu_first_boot(struct adreno_device *adreno_dev)
 		goto clks_gdsc_off;
 
 	ret = gen8_gmu_set_non_bufferable_carveout(adreno_dev);
+	if (ret)
+		goto clks_gdsc_off;
+
+	ret = _populate_ipcc_vrb_size(adreno_dev);
 	if (ret)
 		goto clks_gdsc_off;
 
@@ -570,6 +594,7 @@ err:
 	gen8_hwsched_soccp_vote(adreno_dev, false);
 
 	if (device->gmu_fault) {
+		adreno_dev->adreno_err_code = SNAPSHOT_ERROR_GMU_BOOT_FAILURE;
 		gen8_hwsched_gmu_suspend(adreno_dev, false);
 		return ret;
 	}
@@ -911,6 +936,8 @@ static int gen8_hwsched_boot(struct adreno_device *adreno_dev)
 	bool bcl_state = adreno_dev->bcl_enabled;
 	int ret;
 
+	adreno_dev->adreno_err_code = 0;
+
 	if (test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
 		return 0;
 
@@ -973,6 +1000,8 @@ static int gen8_hwsched_first_boot(struct adreno_device *adreno_dev)
 
 	if (test_bit(GMU_PRIV_FIRST_BOOT_DONE, &gmu->flags))
 		return gen8_hwsched_boot(adreno_dev);
+
+	adreno_dev->adreno_err_code = 0;
 
 	adreno_hwsched_start(adreno_dev);
 
@@ -1440,6 +1469,8 @@ void gen8_hwsched_handle_watchdog(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	u32 mask;
+
+	adreno_dev->adreno_err_code = SNAPSHOT_ERROR_GMU_WATCHDOG_TIMEOUT;
 
 	/* Temporarily mask the watchdog interrupt to prevent a storm */
 	gmu_core_regread(device, GEN8_GMUAO_AO_HOST_INTERRUPT_MASK,
@@ -2377,6 +2408,9 @@ int gen8_hwsched_probe(struct platform_device *pdev,
 				&gmu_dev->kobj, "dcvs"));
 
 	WARN_ON(sysfs_create_file(&gmu_dev->kobj, &dev_attr_thermal_mitigation.attr));
+
+	/* Notify userspace to explicitly apply correct policies */
+	kobject_uevent(&gmu_dev->kobj, KOBJ_ADD);
 
 	return ret;
 }

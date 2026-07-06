@@ -19,7 +19,7 @@
 
 static ssize_t _gpu_model_show(struct kgsl_device *device, char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, adreno_get_gpu_model(device));
+	return scnprintf(buf, PAGE_SIZE, "%s", adreno_get_gpu_model(device));
 }
 
 static ssize_t gpu_model_show(struct device *dev,
@@ -843,9 +843,6 @@ int adreno_sysfs_init(struct adreno_device *adreno_dev)
 	if (gmu_core_isenabled(device)) {
 		gmu_dev =  GMU_PDEV_DEV(device);
 		WARN_ON(sysfs_create_link(&device->dev->kobj, &gmu_dev->kobj, "gmu"));
-
-		/* Notify userspace */
-		kobject_uevent(&gmu_dev->kobj, KOBJ_ADD);
 	}
 	return ret;
 }

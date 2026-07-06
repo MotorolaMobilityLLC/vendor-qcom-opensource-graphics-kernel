@@ -1378,8 +1378,8 @@ static int spel_config_show(struct seq_file *s, void *unused)
 
 	raw = spel->config[2];
 	seq_printf(s, "RAW[2] = 0x%08x\n", raw);
-	seq_printf(s, "    reserved_2                = 0x%lx\n",
-		FIELD_GET(GMU_PWR_BUDGET_RESERVED_2, raw));
+	seq_printf(s, "    num_samples_2             = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_NUM_SAMPLES_2, raw));
 	seq_printf(s, "    cdyn_accum_config_0       = %lu\n",
 		FIELD_GET(GMU_PWR_BUDGET_CDYN_ACCUM_CONFIG_0, raw));
 	seq_printf(s, "    cdyn_hist_alpha           = %lu\n",
@@ -1394,6 +1394,20 @@ static int spel_config_show(struct seq_file *s, void *unused)
 	seq_printf(s, "RAW[3] = 0x%08x\n", raw);
 	seq_printf(s, "    reserved_3                = 0x%lx\n",
 		FIELD_GET(GMU_PWR_BUDGET_RESERVED_3, raw));
+	seq_printf(s, "    use_static_cdyn_bp        = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_USE_STATIC_CDYN_BP, raw));
+	seq_printf(s, "    sys_fw_vote_enforce       = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_SYS_FW_VOTE_ENFORCE, raw));
+	seq_printf(s, "    skip_delayed_gx_vote      = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_SKIP_DELAYED_GX_VOTE, raw));
+	seq_printf(s, "    pwr_limits_mode_val       = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_PWR_LIMITS_MODE_VAL, raw));
+	seq_printf(s, "    pwr_limits_mode_en        = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_PWR_LIMITS_MODE_EN, raw));
+	seq_printf(s, "    forced_time_const_mul_2   = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_FORCED_TIME_CONST_MUL_2, raw));
+	seq_printf(s, "    forced_time_const_mul_1   = %lu\n",
+		FIELD_GET(GMU_PWR_BUDGET_FORCED_TIME_CONST_MUL_1, raw));
 	seq_puts(s, "\n");
 
 	raw = spel->config[4];
@@ -1429,6 +1443,31 @@ static const struct file_operations spel_config_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+
+static int spel_en_show(void *data, u64 *val)
+{
+	struct kgsl_device *device = data;
+	struct gmu_core_device *gmu = &device->gmu_core;
+	struct kgsl_gmu_spel *spel = &gmu->spel;
+
+	*val = (u64)spel->enabled;
+	return 0;
+}
+
+static int spel_en_store(void *data, u64 val)
+{
+	struct kgsl_device *device = data;
+	struct gmu_core_device *gmu = &device->gmu_core;
+	struct kgsl_gmu_spel *spel = &gmu->spel;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+
+	if (val == spel->enabled)
+		return 0;
+
+	return adreno_power_cycle_bool(adreno_dev, &spel->enabled, val);
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(spel_en_fops, spel_en_show, spel_en_store, "%llu\n");
 
 static int _ifpc_hyst_store(void *data, u64 val)
 {
@@ -1757,6 +1796,76 @@ static const struct file_operations gpu_voltage_fops = {
 	.release = single_release,
 };
 
+struct tdcvs_config {
+	u32 enable;
+	u32 data;
+};
+
+static void set_tdcvs(struct adreno_device *adreno_dev, void *priv)
+{
+	struct tdcvs_config *config = (struct tdcvs_config *)priv;
+
+	adreno_dev->tdcvs_enable = config->enable;
+	adreno_dev->tdcvs_data = config->data;
+}
+
+static ssize_t _tdcvs_write(struct file *file, const char __user *user_buf,
+		size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct kgsl_device *device = s->private;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+	int ret;
+	char buf[64];
+	struct tdcvs_config config;
+
+	if (count >= sizeof(buf))
+		return -EINVAL;
+
+	if (copy_from_user(buf, user_buf, count))
+		return -EFAULT;
+
+	buf[count] = 0;
+
+	ret = sscanf(buf, "%x %x", &config.enable, &config.data);
+	if (ret != 2)
+		return -EINVAL;
+
+	/* Config remains the same. No reason to power cycle */
+	if ((config.enable == adreno_dev->tdcvs_enable) && (config.data == adreno_dev->tdcvs_data))
+		goto out;
+
+	ret = adreno_power_cycle(adreno_dev, set_tdcvs, &config);
+	if (ret)
+		return ret;
+
+out:
+	return count;
+}
+
+static int _tdcvs_show(struct seq_file *s, void *unused)
+{
+	struct kgsl_device *device = s->private;
+	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
+
+	seq_printf(s, "0x%x 0x%x\n", adreno_dev->tdcvs_enable, adreno_dev->tdcvs_data);
+	return 0;
+}
+
+static int _tdcvs_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, _tdcvs_show, inode->i_private);
+}
+
+static const struct file_operations tdcvs_fops = {
+	.owner = THIS_MODULE,
+	.open = _tdcvs_open,
+	.read = seq_read,
+	.write = _tdcvs_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void adreno_debugfs_init(struct adreno_device *adreno_dev)
 {
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
@@ -1886,9 +1995,12 @@ void adreno_debugfs_init(struct adreno_device *adreno_dev)
 		debugfs_create_file("gmu_pwr_trace_trigger", 0644, device->gmu_core.gmu_debugfs_dir,
 			device, &gmu_pwr_trace_trigger_fops);
 
-		if (ADRENO_FEATURE(adreno_dev, ADRENO_GMU_SPEL))
+		if (ADRENO_FEATURE(adreno_dev, ADRENO_GMU_SPEL)) {
 			debugfs_create_file("spel_config", 0644, device->gmu_core.gmu_debugfs_dir,
 				device, &spel_config_fops);
+			debugfs_create_file("spel_enable", 0644,
+				device->gmu_core.gmu_debugfs_dir, device, &spel_en_fops);
+		}
 	}
 
 	if (ADRENO_FEATURE(adreno_dev, ADRENO_GMU_BASED_DCVS)) {
@@ -1898,6 +2010,10 @@ void adreno_debugfs_init(struct adreno_device *adreno_dev)
 			debugfs_create_file("fence_deadline_boost", 0644, device->d_debugfs,
 					device, &fence_deadline_boost_fops);
 	}
+
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_TDCVS))
+		debugfs_create_file("tdcvs", 0644, device->d_debugfs,
+				device, &tdcvs_fops);
 
 	debugfs_create_file("gpu_voltage", 0644, device->d_debugfs,
 			device, &gpu_voltage_fops);

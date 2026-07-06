@@ -54,6 +54,7 @@ enum gmu_platform_capabilities {
 	FAC_POWER_CONTROL_WA = 8,
 	FAC_SYNX = 9,
 	FAC_DYNAMIC_CTX_PRI_UPDATE = 10,
+	FAC_HYBRID_FENCE = 12,
 };
 
 /*
@@ -251,6 +252,18 @@ enum gmu_vrb_idx {
 	VRB_NON_BUFFERABLE_CARVEOUT_SIZE = 20,
 	/* Contains the size (bytes) of synx memory */
 	VRB_SYNX_SIZE_BYTES = 21,
+	/*
+	 * Contains the size (bytes) of hw fence memory. This needs to be communicated to GMU so
+	 * that GMU doesn't hardcode it.
+	 */
+	VRB_HW_FENCE_SIZE_BYTES = 22,
+	/*
+	 * Contains the size (bytes) of ipcc register space. This needs to be communicated to GMU so
+	 * that GMU doesn't hardcode it.
+	 */
+	VRB_IPCC_SIZE_BYTES = 23,
+	/* Contains the address of SPEL trace buffer */
+	VRB_SPEL_TRACE_BUFFER_ADDR_IDX = 24,
 };
 
 /* For GMU Trace */
@@ -356,6 +369,7 @@ enum gmu_trace_id {
 	GMU_TRACE_CTX_PRI_UPDATE_REQ      = 11,
 	GMU_TRACE_CTX_PRI_UPDATE_DONE     = 12,
 	GMU_TRACE_CTX_PRI_REQ_DEFERRED    = 13,
+	GMU_TRACE_SPEL_CAP_PWRLEVEL       = 14,
 	GMU_TRACE_MAX,
 };
 
@@ -380,6 +394,10 @@ struct trace_ext_hw_fence_signal {
 struct trace_syncobj_retire {
 	u32 gmu_ctxt_id;
 	u32 timestamp;
+} __packed;
+
+struct trace_spel_cap_pwrlevel {
+	u32 pwrlevel;
 } __packed;
 
 #define TRACE_FLAG_BIT_DCVS_VOTE	0
@@ -485,7 +503,9 @@ struct kgsl_gmu_trace {
  * struct kgsl_gmu_spel - Struct for SPEL status / configuration details
  */
 struct kgsl_gmu_spel {
-	/** @enabled: True if SPEL is enabled */
+	/** @handshake_done: True if the SPEL handshake succeeded */
+	bool handshake_done;
+	/** @enabled: True if SPEL is enabled (controllable via debugfs) */
 	bool enabled;
 	/** @config: Power budget configuration */
 	u32 config[GMU_PWR_BUDGET_DWORDS];
@@ -715,6 +735,18 @@ struct gmu_core_device {
 	u32 gmu_pwr_limits_trace_buf_size;
 	/** @spel: Container for SPEL related data */
 	struct kgsl_gmu_spel spel;
+	/* @spel_trace: gmu trace container for power level clamp events */
+	struct kgsl_gmu_trace spel_trace;
+	/**
+	 * @output_fence_type: This is to track whether to create a synx fence or hw fence for
+	 * backing output fences
+	 */
+	u32 output_fence_type;
+	/**
+	 * @input_fence_type: This is to track whether to import external fences using synx session
+	 * or hw fence session
+	 */
+	u32 input_fence_type;
 };
 
 extern struct platform_driver a6xx_gmu_driver;
@@ -1182,5 +1214,11 @@ bool gmu_core_is_hw_fencing_enabled(struct kgsl_device *device);
  * Return: Boolean to indicate if hw fences or synx is enabled or not
  */
 bool gmu_core_is_gmu_fencing_enabled(struct kgsl_device *device);
+
+/**
+ * gmu_core_set_fence_type() - Set the input and output fence type
+ * @device: Pointer to the kgsl device
+ */
+void gmu_core_set_fence_type(struct kgsl_device *device);
 
 #endif /* __KGSL_GMU_CORE_H */

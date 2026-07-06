@@ -1209,6 +1209,8 @@ int gen8_init(struct adreno_device *adreno_dev)
 	adreno_dev->ahb_timeout_val = adreno_get_ahb_timeout_val(adreno_dev,
 			gen8_core->noc_timeout_us);
 	adreno_dev->bcl_data = gen8_core->bcl_data;
+	adreno_dev->tdcvs_enable = gen8_core->tdcvs_enable;
+	adreno_dev->tdcvs_data = gen8_core->tdcvs_data;
 
 	adreno_dev->cooperative_reset = ADRENO_FEATURE(adreno_dev,
 			ADRENO_COOP_RESET);
@@ -2569,6 +2571,7 @@ static void gen8_get_cp_hwfault_status(struct adreno_device *adreno_dev, u32 sta
 			[CP_HW_RBFAULT] = "RBFAULT",
 			[CP_HW_IB1FAULT] = "IB1FAULT",
 			[CP_HW_IB2FAULT] = "IB2FAULT",
+			[CP_HW_IB3FAULT] = "IB3FAULT",
 			[CP_HW_SDSFAULT] = "SDSFAULT",
 			[CP_HW_MRBFAULT] = "MRGFAULT",
 			[CP_HW_VSDFAULT] = "VSDFAULT",
@@ -2607,7 +2610,8 @@ static void gen8_get_cp_hwfault_status(struct adreno_device *adreno_dev, u32 sta
 	gen8_host_aperture_clear(adreno_dev);
 
 	dev_crit_ratelimited(device->dev, "CP HW Fault pipe_id:%u %s\n", pipe_id,
-			hw_status < ARRAY_SIZE(table) ? table[hw_status] : "UNKNOWN");
+			(hw_status < ARRAY_SIZE(table) && table[hw_status]) ?
+			table[hw_status] : "UNKNOWN");
 }
 
 static void gen8_get_cp_swfault_status(struct adreno_device *adreno_dev, u32 status)
@@ -2667,7 +2671,8 @@ static void gen8_get_cp_swfault_status(struct adreno_device *adreno_dev, u32 sta
 			      pipe_id, first_slice, 0);
 
 	dev_crit_ratelimited(device->dev, "CP SW Fault pipe_id: %u %s\n", pipe_id,
-			sw_status < ARRAY_SIZE(table) ? table[sw_status] : "UNKNOWN");
+			(sw_status < ARRAY_SIZE(table) && table[sw_status]) ?
+			table[sw_status] : "UNKNOWN");
 
 	if (sw_status & BIT(CP_SW_OPCODEERROR)) {
 		gen8_regwrite_aperture(device, GEN8_CP_SQE_STAT_ADDR_PIPE, 1,
@@ -3902,6 +3907,29 @@ u32 gen8_get_gmem_size(struct adreno_device *adreno_dev)
 	return adreno_dev->gpucore->gmem_size;
 }
 
+static int gen8_get_speed_bin(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	int status;
+	u32 val;
+
+	if (!adreno_is_gen8_11_x(adreno_dev))
+		return -EOPNOTSUPP;
+
+	status = kgsl_scm_gpu_init_regs(&device->pdev->dev, GPU_PROBE);
+	if (status)
+		return status;
+
+	kgsl_regread(device, GEN8_GPU_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS, &val);
+	status = FIELD_GET(GENMASK(8, 0), val);
+
+	/* Check if val is valid as a speed_bin */
+	if (status <= GEN8_GPU_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS_MIN)
+		return -EINVAL;
+
+	return status;
+}
+
 const struct gen8_gpudev adreno_gen8_hwsched_gpudev = {
 	.base = {
 		.reg_offsets = gen8_register_offsets,
@@ -3930,6 +3958,7 @@ const struct gen8_gpudev adreno_gen8_hwsched_gpudev = {
 		.acquire_cp_semaphore = gen8_acquire_cp_semaphore,
 		.release_cp_semaphore = gen8_release_cp_semaphore,
 		.get_gmem_size = gen8_get_gmem_size,
+		.get_speed_bin = gen8_get_speed_bin,
 		.remove = gen8_hwsched_remove,
 	},
 	.hfi_probe = gen8_hwsched_hfi_probe,
@@ -3964,6 +3993,7 @@ const struct gen8_gpudev adreno_gen8_gmu_gpudev = {
 		.acquire_cp_semaphore = gen8_acquire_cp_semaphore,
 		.release_cp_semaphore = gen8_release_cp_semaphore,
 		.get_gmem_size = gen8_get_gmem_size,
+		.get_speed_bin = gen8_get_speed_bin,
 	},
 	.hfi_probe = gen8_gmu_hfi_probe,
 	.handle_watchdog = gen8_gmu_handle_watchdog,

@@ -41,6 +41,7 @@
 #include "kgsl_sysfs.h"
 #include "kgsl_trace.h"
 #include "kgsl_util.h"
+#include "kgsl_snapshot.h"
 /* Instantiate tracepoints */
 #define CREATE_TRACE_POINTS
 #include "kgsl_power_trace.h"
@@ -95,6 +96,7 @@ static inline struct kgsl_pagetable *_get_memdesc_pagetable(
 static void kgsl_mem_entry_detach_process(struct kgsl_mem_entry *entry);
 
 static const struct vm_operations_struct kgsl_gpumem_vm_ops;
+static const struct vm_operations_struct kgsl_gpumem_guard_vm_ops;
 
 #if (KERNEL_VERSION(6, 10, 0) > LINUX_VERSION_CODE)
 static unsigned long kgsl_mm_get_unmapped_area(struct mm_struct *mm, struct file *file,
@@ -903,6 +905,7 @@ kgsl_context_destroy(struct kref *kref)
 		context->id = KGSL_CONTEXT_INVALID;
 	}
 	write_unlock(&device->context_lock);
+	kgsl_free_context_snapshot(device, context);
 	kgsl_process_private_put(context->proc_priv);
 
 	device->ftbl->drawctxt_destroy(context);
@@ -2977,7 +2980,8 @@ static bool check_vma(struct kgsl_device *device, struct kgsl_memdesc *memdesc,
 		return false;
 
 	/* Don't remap memory that we already own */
-	if (vma->vm_file && (vma->vm_ops == &kgsl_gpumem_vm_ops))
+	if (vma->vm_file && ((vma->vm_ops == &kgsl_gpumem_vm_ops) ||
+		(vma->vm_ops == &kgsl_gpumem_guard_vm_ops)))
 		return false;
 
 	cached = _vma_is_cached(vma);
@@ -2990,7 +2994,8 @@ static bool check_vma(struct kgsl_device *device, struct kgsl_memdesc *memdesc,
 			return false;
 
 		/* Don't remap memory that we already own */
-		if (vma->vm_file && (vma->vm_ops == &kgsl_gpumem_vm_ops))
+		if (vma->vm_file && ((vma->vm_ops == &kgsl_gpumem_vm_ops) ||
+			(vma->vm_ops == &kgsl_gpumem_guard_vm_ops)))
 			return false;
 
 		/*
@@ -3209,7 +3214,8 @@ static long _gpuobj_map_dma_buf(struct kgsl_device *device,
 		KGSL_MEMALIGN_MASK |
 		KGSL_MEMFLAGS_SECURE |
 		KGSL_MEMFLAGS_FORCE_32BIT |
-		KGSL_MEMFLAGS_GUARD_PAGE;
+		KGSL_MEMFLAGS_GUARD_PAGE |
+		KGSL_MEMFLAGS_UNMAPPED_GUARD_PAGES_MASK;
 
 	kgsl_memdesc_init(device, &entry->memdesc, param->flags);
 
@@ -4081,16 +4087,19 @@ long kgsl_ioctl_get_fault_report(struct kgsl_device_private *dev_priv,
 	struct kgsl_fault_report *param = data;
 	u32 size = min_t(u32, sizeof(struct kgsl_fault), param->faultsize);
 	void __user *ptr = u64_to_user_ptr(param->faultlist);
+	void __user *snapshot_ptr = NULL;
 	struct kgsl_context *context;
+	struct kgsl_device *device;
 	int i, ret = 0;
+	u64 total_snapshot_size, addr;
+	struct kgsl_snapshot *snapshot;
 
 	context = kgsl_context_get_owner(dev_priv, param->context_id);
 	if (!context)
 		return -EINVAL;
 
-	/* This IOCTL is valid for invalidated contexts only */
-	if (!(context->flags & KGSL_CONTEXT_FAULT_INFO) ||
-		!kgsl_context_invalid(context)) {
+	device = context->device;
+	if (!(context->flags & KGSL_CONTEXT_FAULT_INFO)) {
 		ret = -EINVAL;
 		goto err;
 	}
@@ -4098,8 +4107,7 @@ long kgsl_ioctl_get_fault_report(struct kgsl_device_private *dev_priv,
 	/* Return the number of fault types */
 	if (!param->faultlist) {
 		param->faultnents = KGSL_FAULT_TYPE_MAX;
-		kgsl_context_put(context);
-		return 0;
+		goto process_snapshot;
 	}
 
 	/* Check if it's a request to get fault counts or to fill the fault information */
@@ -4126,6 +4134,57 @@ long kgsl_ioctl_get_fault_report(struct kgsl_device_private *dev_priv,
 		ret = kgsl_update_fault_details(context, ptr, param->faultnents,
 			param->faultsize);
 
+process_snapshot:
+	mutex_lock(&device->fault_report_mutex);
+	snapshot = device->secondary_snapshot;
+	if (!snapshot || (snapshot->owner != context))
+		goto unlock;
+
+	ret = wait_for_completion_interruptible(&snapshot->dump_gate);
+	if (ret)
+		goto unlock;
+
+	snapshot_ptr = u64_to_user_ptr(param->snapshot_addr);
+	total_snapshot_size = snapshot->size + snapshot->mempool_size;
+
+	if (!snapshot_ptr) {
+		param->snapshot_size = total_snapshot_size;
+		goto unlock;
+	}
+
+	if (param->snapshot_size < total_snapshot_size) {
+		ret = -ERANGE;
+		goto unlock;
+	}
+
+	if (copy_to_user(snapshot_ptr, snapshot->start,
+		snapshot->size)) {
+		ret = -EFAULT;
+		goto unlock;
+	}
+
+	if (!snapshot->mempool_size)
+		goto unlock;
+
+	if (check_add_overflow(param->snapshot_addr, snapshot->size, &addr)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	if (copy_to_user(u64_to_user_ptr(addr),
+		snapshot->mempool, snapshot->mempool_size)) {
+		ret = -EFAULT;
+		goto unlock;
+	}
+
+	kgsl_free_snapshot(snapshot);
+	device->secondary_snapshot = NULL;
+	mutex_unlock(&device->fault_report_mutex);
+	kgsl_context_put(context);
+	return 0;
+
+unlock:
+	mutex_unlock(&device->fault_report_mutex);
 err:
 	kgsl_context_put(context);
 	return ret;
@@ -4322,7 +4381,8 @@ struct kgsl_mem_entry *gpumem_alloc_entry(
 		| KGSL_MEMFLAGS_SECURE
 		| KGSL_MEMFLAGS_FORCE_32BIT
 		| KGSL_MEMFLAGS_IOCOHERENT
-		| KGSL_MEMFLAGS_GUARD_PAGE;
+		| KGSL_MEMFLAGS_GUARD_PAGE
+		| KGSL_MEMFLAGS_UNMAPPED_GUARD_PAGES_MASK;
 
 	/* Return not supported error if secure memory isn't enabled */
 	if ((flags & KGSL_MEMFLAGS_SECURE) && !check_and_warn_secured(device))
@@ -4633,7 +4693,7 @@ kgsl_memstore_vm_fault(struct vm_fault *vmf)
 {
 	struct kgsl_memdesc *memdesc = vmf->vma->vm_private_data;
 
-	return memdesc->ops->vmfault(memdesc, vmf->vma, vmf);
+	return memdesc->ops->vmfault(memdesc, vmf->vma, vmf, 0);
 }
 
 static const struct vm_operations_struct kgsl_memstore_vm_ops = {
@@ -4725,7 +4785,7 @@ kgsl_gpumem_vm_fault(struct vm_fault *vmf)
 	if (!entry->memdesc.ops || !entry->memdesc.ops->vmfault)
 		return VM_FAULT_SIGBUS;
 
-	return entry->memdesc.ops->vmfault(&entry->memdesc, vmf->vma, vmf);
+	return entry->memdesc.ops->vmfault(&entry->memdesc, vmf->vma, vmf, 0);
 }
 
 static void
@@ -4761,6 +4821,26 @@ kgsl_gpumem_vm_close(struct vm_area_struct *vma)
 static const struct vm_operations_struct kgsl_gpumem_vm_ops = {
 	.open  = kgsl_gpumem_vm_open,
 	.fault = kgsl_gpumem_vm_fault,
+	.close = kgsl_gpumem_vm_close,
+};
+
+static vm_fault_t kgsl_gpumem_guard_vm_fault(struct vm_fault *vmf)
+{
+	struct kgsl_mem_entry *entry = vmf->vma->vm_private_data;
+	u64 data_offset;
+
+	if (!entry)
+		return VM_FAULT_SIGBUS;
+	if (!entry->memdesc.ops || !entry->memdesc.ops->vmfault)
+		return VM_FAULT_SIGBUS;
+
+	data_offset = (u64)entry->memdesc.unmapped_guard_page_count * PAGE_SIZE;
+	return entry->memdesc.ops->vmfault(&entry->memdesc, vmf->vma, vmf, data_offset);
+}
+
+static const struct vm_operations_struct kgsl_gpumem_guard_vm_ops = {
+	.open = kgsl_gpumem_vm_open,
+	.fault = kgsl_gpumem_guard_vm_fault,
 	.close = kgsl_gpumem_vm_close,
 };
 
@@ -4993,6 +5073,8 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	unsigned int cache;
 	unsigned long vma_offset = vma->vm_pgoff << PAGE_SHIFT;
+	unsigned long vma_size = vma->vm_end - vma->vm_start;
+	unsigned long data_start = vma->vm_start;
 	struct kgsl_device_private *dev_priv = file->private_data;
 	struct kgsl_process_private *private = dev_priv->process_priv;
 	struct kgsl_mem_entry *entry = NULL;
@@ -5009,8 +5091,7 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 	 * The reference count on the entry that we get from
 	 * get_mmap_entry() will be held until kgsl_gpumem_vm_close().
 	 */
-	ret = get_mmap_entry(private, &entry, vma->vm_pgoff,
-				vma->vm_end - vma->vm_start);
+	ret = get_mmap_entry(private, &entry, vma->vm_pgoff, vma_size);
 	if (ret)
 		return ret;
 
@@ -5039,7 +5120,12 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 		break;
 	}
 
-	vma->vm_ops = &kgsl_gpumem_vm_ops;
+	/* When mapping the full footprint, offset past any potential unmapped regions */
+	if (vma_size == kgsl_memdesc_footprint(&entry->memdesc)) {
+		vma->vm_ops = &kgsl_gpumem_guard_vm_ops;
+		data_start += entry->memdesc.unmapped_guard_page_count * PAGE_SIZE;
+	} else
+		vma->vm_ops = &kgsl_gpumem_vm_ops;
 
 	flags = entry->memdesc.flags;
 
@@ -5047,7 +5133,7 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 	    (cache == KGSL_CACHEMODE_WRITEBACK ||
 	     cache == KGSL_CACHEMODE_WRITETHROUGH)) {
 		int i;
-		unsigned long addr = vma->vm_start;
+		unsigned long addr = data_start;
 		struct kgsl_memdesc *m = &entry->memdesc;
 
 		for (i = 0; i < m->page_count; i++) {
@@ -5080,7 +5166,7 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 	if (atomic_inc_return(&entry->map_count) == 1)
 		atomic64_add(entry->memdesc.size, &entry->priv->gpumem_mapped);
 
-	trace_kgsl_mem_mmap(entry, vma->vm_start);
+	trace_kgsl_mem_mmap(entry, data_start);
 	return 0;
 }
 
@@ -5333,7 +5419,7 @@ int kgsl_of_property_read_ddrtype(struct device_node *node, const char *base,
 		ret = snprintf(str, sizeof(str), "%s-ddr%d", base, ddr);
 
 		/* WARN_ON() if the array size was too small for the string */
-		if (WARN_ON(ret > sizeof(str)))
+		if (WARN_ON(ret >= sizeof(str)))
 			return -ENOMEM;
 
 		/* Read the expanded string */
