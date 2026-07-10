@@ -126,4 +126,14 @@ void gen8_hwsched_set_pwrconstraint(struct adreno_device *adreno_dev, u32 contex
  * @adreno_dev: A handle to adreno device
  */
 void gen8_hwsched_init_ucode_regs(struct adreno_device *adreno_dev);
+
+/**
+ * gen8_hwsched_pwrlevel_change_settings - Handle powerlevel change notification
+ * @adreno_dev: A handle to adreno device
+ * @prelevel: Powerlevel index prior to powerlevel change
+ * @postlevel: Powerlevel index after the powerlevel change
+ * @post: True if post pwrlevel notification
+ */
+void gen8_hwsched_pwrlevel_change_settings(struct adreno_device *adreno_dev,
+				unsigned int prelevel, unsigned int postlevel, bool post);
 #endif
