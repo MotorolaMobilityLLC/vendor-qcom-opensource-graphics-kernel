@@ -3831,7 +3831,7 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_4_0 = {
 			ADRENO_CONTENT_PROTECTION | ADRENO_LPAC | ADRENO_AQE |
 			ADRENO_GMU_WARMBOOT | ADRENO_L3_VOTE | ADRENO_IFPC |
 			ADRENO_BCL | ADRENO_ACD | ADRENO_HW_FENCE |
-			ADRENO_PREEMPTION | ADRENO_GMU_AB,
+			ADRENO_PREEMPTION | ADRENO_GMU_AB | ADRENO_RT_HINT,
 		.gpudev = &adreno_gen8_hwsched_gpudev.base,
 		.perfcounters = &adreno_gen8_perfcounters,
 		.uche_gmem_alignment = SZ_64M,
@@ -4218,6 +4218,8 @@ static const struct gen8_nonctxt_regs gen8_9_0_nonctxt_regs[] = {
 	{ GEN8_SP_READ_SEL, 0x0001ff00, BIT(PIPE_NONE) },
 	{ GEN8_TPL1_DBG_ECO_CNTL, 0x10100000, BIT(PIPE_NONE) },
 	{ GEN8_TPL1_DBG_ECO_CNTL1, 0x04000720, BIT(PIPE_NONE) },
+	/* Disable HLSQ stproc stc_buf_mode */
+	{ GEN8_SP_HLSQ_DBG_ECO_CNTL_3, BIT(7), BIT(PIPE_NONE) },
 	{ 0 },
 };
 
@@ -4581,7 +4583,7 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_11_0 = {
 			ADRENO_ACD | ADRENO_GMU_AB | ADRENO_HW_FENCE | ADRENO_GMU_SPEL |
 			ADRENO_AHB_TIMEOUT_RECOVERY | ADRENO_FENCE_DEADLINE_BOOST |
 			ADRENO_TSENSE_DYNAMIC_PERIOD | ADRENO_GMU_THINMEM_CFG |
-			ADRENO_GMU_DYNAMIC_CTX_PRIORITY | ADRENO_TDCVS | ADRENO_ACD_AVG |
+			ADRENO_GMU_DYNAMIC_CTX_PRIORITY | ADRENO_ACD_AVG |
 			ADRENO_SYNX,
 		.gpudev = &adreno_gen8_hwsched_gpudev.base,
 		.perfcounters = &adreno_gen8_2_x_perfcounters,
@@ -4722,7 +4724,7 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_11_1 = {
 			ADRENO_ACD | ADRENO_GMU_AB | ADRENO_HW_FENCE | ADRENO_GMU_SPEL |
 			ADRENO_AHB_TIMEOUT_RECOVERY | ADRENO_FENCE_DEADLINE_BOOST |
 			ADRENO_TSENSE_DYNAMIC_PERIOD | ADRENO_GMU_THINMEM_CFG |
-			ADRENO_GMU_DYNAMIC_CTX_PRIORITY | ADRENO_TDCVS | ADRENO_ACD_AVG |
+			ADRENO_GMU_DYNAMIC_CTX_PRIORITY | ADRENO_ACD_AVG |
 			ADRENO_SYNX,
 		.gpudev = &adreno_gen8_hwsched_gpudev.base,
 		.perfcounters = &adreno_gen8_2_x_perfcounters,
@@ -4775,12 +4777,16 @@ static const struct gen8_nonctxt_regs gen8_14_0_nonctxt_regs[] = {
 	{ GEN8_PC_AUTO_VERTEX_STRIDE, 0x00000001, BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_PC_VIS_STREAM_CNTL, 0x10010000, BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_PC_CONTEXT_SWITCH_STABILIZE_CNTL_1, 0x00000002, BIT(PIPE_BV) | BIT(PIPE_BR) },
-	{ GEN8_PC_CHICKEN_BITS_1, 0x00000003, BIT(PIPE_BV) | BIT(PIPE_BR) },
+	/* BIT(11): Disable skipIdx to avoid PDMA hang with restart-index draws */
+	{ GEN8_PC_CHICKEN_BITS_1, 0x00000803, BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_PC_CHICKEN_BITS_2, 0x00000200, BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_PC_CHICKEN_BITS_3, 0x00400000, BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_PC_CHICKEN_BITS_4, 0x00500050, BIT(PIPE_BV) | BIT(PIPE_BR) },
-	/* Disable GS Quad primitive */
-	{ GEN8_PC_CHICKEN_BITS_5, BIT(28), BIT(PIPE_BV) | BIT(PIPE_BR) },
+	/*
+	 * BIT(28): Disable GS Quad primitive
+	 * BIT(30): Disable skipIdx to avoid PDMA hang with restart-index draws
+	 */
+	{ GEN8_PC_CHICKEN_BITS_5, BIT(28) | BIT(30), BIT(PIPE_BV) | BIT(PIPE_BR) },
 	{ GEN8_RB_CCU_CNTL, 0x00000068, BIT(PIPE_BR) },
 	/*
 	 * BIT(10): Disable sysmem nonfclear feature
@@ -4862,7 +4868,7 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_14_0 = {
 			ADRENO_GMU_AB | ADRENO_HW_FENCE | ADRENO_AHB_TIMEOUT_RECOVERY |
 			ADRENO_GMU_THINMEM_CFG | ADRENO_FENCE_DEADLINE_BOOST |
 			ADRENO_TSENSE_DYNAMIC_PERIOD | ADRENO_GMU_DYNAMIC_CTX_PRIORITY |
-			ADRENO_ACD | ADRENO_CLX | ADRENO_SYNX,
+			ADRENO_ACD | ADRENO_CLX | ADRENO_SYNX | ADRENO_GMU_SPEL,
 		.gpudev = &adreno_gen8_hwsched_gpudev.base,
 		.perfcounters = &adreno_gen8_2_x_perfcounters,
 		.uche_gmem_alignment = SZ_64M,
@@ -4900,6 +4906,8 @@ static const struct adreno_gen8_core adreno_gpu_core_gen8_14_0 = {
 	.thinmem_cfg_data = 14,
 	.dynamic_bcl_lut = gen8_dynamic_bcl_lut,
 	.clx_tbl = &gen8_14_0_clx_table,
+	.tdcvs_enable = 1,
+	.tdcvs_data = 0x410e1800,
 };
 
 static const struct adreno_gen8_core adreno_gpu_core_gen8_17_0 = {
