@@ -525,7 +525,7 @@ static vm_fault_t kgsl_paged_vmfault(struct kgsl_memdesc *memdesc,
 				struct vm_area_struct *vma,
 				struct vm_fault *vmf, u64 data_offset)
 {
-	int pgoff, ret, count, order, i;
+	int pgoff, ret;
 	struct page *page;
 	u64 offset = ((u64)vma->vm_pgoff << PAGE_SHIFT) + (vmf->address - vma->vm_start);
 
@@ -545,6 +545,7 @@ static vm_fault_t kgsl_paged_vmfault(struct kgsl_memdesc *memdesc,
 		/* We are here because page was reclaimed */
 		SET_FLAG(KGSL_MEMDESC_SKIP_RECLAIM, &memdesc->priv);
 		mutex_unlock(&memdesc->lock);
+
 		page = shmem_read_mapping_page_gfp(
 			memdesc->shmem_filp->f_mapping, pgoff,
 			kgsl_gfp_mask(0));
@@ -562,21 +563,6 @@ static vm_fault_t kgsl_paged_vmfault(struct kgsl_memdesc *memdesc,
 			memdesc->pages[pgoff] = page;
 			atomic_dec(&priv->unpinned_page_count);
 			get_page(page);
-			/* Handle trailing pages */
-			order = compound_order(page);
-			count = 1 << order;
-			for (i = 1; i < count; i++) {
-				if (memdesc->pages[pgoff + i]) {
-					WARN(memdesc->pages[pgoff + i] !=
-							kgsl_nth_page(page, i),
-							"Mismatch between reclaimed page and\
-							shmem cached page\n");
-					continue;
-				}
-
-				memdesc->pages[pgoff + i] = kgsl_nth_page(page, i);
-				atomic_dec(&priv->unpinned_page_count);
-			}
 		}
 	}
 	mutex_unlock(&memdesc->lock);
