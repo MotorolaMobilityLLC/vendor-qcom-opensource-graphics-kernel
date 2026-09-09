@@ -1562,6 +1562,39 @@ TRACE_EVENT(kgsl_pool_get_page,
 	)
 );
 
+TRACE_EVENT(kgsl_pool_alloc,
+	TP_PROTO(const char *comm, pid_t pid, int order, u32 pool_count,
+		bool pool_found, u32 count, u32 reserved, bool critical_ui),
+	TP_ARGS(comm, pid, order, pool_count, pool_found, count, reserved,
+		critical_ui),
+	TP_STRUCT__entry(
+		__string(comm, comm)
+		__field(pid_t, pid)
+		__field(int, order)
+		__field(u32, pool_count)
+		__field(bool, pool_found)
+		__field(u32, count)
+		__field(u32, reserved)
+		__field(bool, critical_ui)
+	),
+	TP_fast_assign(
+		kgsl_assign_str(comm, comm);
+		__entry->pid = pid;
+		__entry->order = order;
+		__entry->pool_count = pool_count;
+		__entry->pool_found = pool_found;
+		__entry->count = count;
+		__entry->reserved = reserved;
+		__entry->critical_ui = critical_ui;
+	),
+	TP_printk("comm=%s pid=%d order=%d pool_count=%u pool_found=%d "
+		"critical_ui=%d count=%u reserved=%u",
+		__get_str(comm), __entry->pid, __entry->order,
+		__entry->pool_count, __entry->pool_found,
+		__entry->critical_ui, __entry->count,
+		__entry->reserved)
+);
+
 TRACE_EVENT(kgsl_pool_alloc_page_system,
 	TP_PROTO(int order),
 	TP_ARGS(order),

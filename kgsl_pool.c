@@ -9,6 +9,8 @@
 #include <linux/mm.h>
 #include <linux/of.h>
 #include <linux/scatterlist.h>
+#include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/version.h>
 
 #include "kgsl_debugfs.h"
@@ -188,6 +190,17 @@ static void kgsl_destroy_page_pool(struct kgsl_page_pool *pool)
 struct kgsl_page_pool kgsl_pools[6];
 int kgsl_num_pools;
 static int kgsl_pool_max_pages;
+
+// BEGIN Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
+#define KGSL_LAUNCHER3_COMM	"orola.launcher3"
+#define KGSL_SYSTEMUI_COMM	"ndroid.systemui"
+
+static bool kgsl_is_critical_ui(const char *comm)
+{
+	return !strncmp(comm, KGSL_LAUNCHER3_COMM, TASK_COMM_LEN) ||
+		!strncmp(comm, KGSL_SYSTEMUI_COMM, TASK_COMM_LEN);
+}
+// END Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
 
 /* Return the index of the pool for the specified order */
 static int kgsl_get_pool_index(int order)
@@ -454,6 +467,10 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	int pool_idx;
 	size_t size = 0;
 	gfp_t gfp_mask = (kgsl_gfp_mask(order) | __GFP_ZERO);
+// BEGIN Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
+	const char *comm;
+	bool critical_ui;
+// END Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
 
 	if ((pages == NULL) || pages_len < (*page_size >> PAGE_SHIFT))
 		return -EINVAL;
@@ -495,8 +512,20 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 		}
 	}
 
+// BEGIN Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
+	comm = current->group_leader->comm;
+	/* Keep reserved pool pages for Launcher/SystemUI allocation bursts. */
+	critical_ui = kgsl_is_critical_ui(comm);
+
+	if (trace_kgsl_pool_alloc_enabled())
+		trace_kgsl_pool_alloc(comm, task_tgid_nr(current), order,
+			kgsl_num_pools, true, READ_ONCE(pool->page_count),
+			pool->reserved_pages, critical_ui);
+
 	pool_idx = kgsl_get_pool_index(order);
-	page = _kgsl_pool_get_page(pool);
+	page = critical_ui ? _kgsl_pool_get_page(pool) :
+		_kgsl_pool_get_nonreserved_page(pool);
+// END Motorola, moto perf, lihz21, 09/10/2026, IKPERF-1367
 
 	/* Allocate a new page if not allocated from pool */
 	if (page == NULL) {
