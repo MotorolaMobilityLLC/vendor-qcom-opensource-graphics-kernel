@@ -1613,6 +1613,15 @@ void gen8_hwsched_hfi_stop(struct adreno_device *adreno_dev)
 	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
 
+	/*
+	 * Make sure the f2h task doesn't run until unparked during next SLUMBER exit. This is
+	 * to avoid a case where f2h task races with next SLUMBER exit and processes inline acks.
+	 * The check for HFI_IRQ_MSGQ_MASK is to avoid calling kthread_park() on an already parked
+	 * thread, as that results in a kernel warning.
+	 */
+	if (hfi->irq_mask & HFI_IRQ_MSGQ_MASK)
+		kthread_park(hfi->f2h_task);
+
 	hfi->irq_mask &= ~HFI_IRQ_MSGQ_MASK;
 
 	/*
@@ -1633,6 +1642,8 @@ void gen8_hwsched_hfi_stop(struct adreno_device *adreno_dev)
 static void gen8_hwsched_enable_async_hfi(struct adreno_device *adreno_dev)
 {
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
+
+	kthread_unpark(hfi->f2h_task);
 
 	hfi->irq_mask |= HFI_IRQ_MSGQ_MASK;
 
@@ -3249,26 +3260,48 @@ int gen8_hwsched_lpac_cp_init(struct adreno_device *adreno_dev)
 			"LPAC CP initialization failed to idle\n");
 }
 
+static bool all_f2h_queues_empty(struct adreno_device *adreno_dev)
+{
+	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
+	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
+	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
+
+	/* Msgq irq is enabled and msgq has messages to process */
+	if ((hfi->irq_mask & HFI_IRQ_MSGQ_MASK) &&
+		  !adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_MSG_ID))
+		return false;
+
+	/* Trace buffer has messages to process */
+	if (!gmu_core_is_trace_empty(device->gmu_core.trace.md->hostptr))
+		return false;
+
+	 /* SPEL Trace buffer has messages to process */
+	if  (!IS_ERR_OR_NULL(device->gmu_core.spel_trace.md) &&
+		  !gmu_core_is_trace_empty(device->gmu_core.spel_trace.md->hostptr))
+		return false;
+
+	 /* Dbgq has messages to process */
+	if (!adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_DBG_ID))
+		return false;
+
+	return true;
+}
+
 static int hfi_f2h_main(void *arg)
 {
 	struct adreno_device *adreno_dev = arg;
 	struct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 	struct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
-	struct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);
 
 	while (!kthread_should_stop()) {
-		wait_event_interruptible(hfi->f2h_wq, kthread_should_stop() ||
-			/* If msgq irq is enabled and msgq has messages to process */
-			(((hfi->irq_mask & HFI_IRQ_MSGQ_MASK) &&
-			  !adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_MSG_ID)) ||
-			 /* Trace buffer has messages to process */
-			 !gmu_core_is_trace_empty(device->gmu_core.trace.md->hostptr) ||
-			 /* SPEL Trace buffer has messages to process */
-			 (!IS_ERR_OR_NULL(device->gmu_core.spel_trace.md) &&
-			  !gmu_core_is_trace_empty(device->gmu_core.spel_trace.md->hostptr)) ||
-			 /* Dbgq has messages to process */
-			 !adreno_hfi_is_queue_empty(adreno_dev, gmu->hfi.hfi_mem, HFI_DBG_ID)));
+		wait_event_interruptible(hfi->f2h_wq, kthread_should_stop() || kthread_should_park()
+			|| !all_f2h_queues_empty(adreno_dev));
+
+		if (kthread_should_park() && all_f2h_queues_empty(adreno_dev)) {
+			kthread_parkme();
+			continue;
+		}
 
 		if (kthread_should_stop())
 			break;

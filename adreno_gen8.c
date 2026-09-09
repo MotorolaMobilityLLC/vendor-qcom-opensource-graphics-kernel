@@ -1707,7 +1707,8 @@ void gen8_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 
 		if ((r == gen8_ifpc_pwrup_reglist ||
 				r == gen8_2_0_ifpc_pwrup_reglist ||
-				r == gen8_3_0_ifpc_pwrup_reglist)) {
+				r == gen8_3_0_ifpc_pwrup_reglist ||
+				r == gen8_11_0_ifpc_pwrup_reglist)) {
 			u32 cs_len = adreno_coresight_patch_pwrup_reglist(adreno_dev, dest);
 
 			lock->ifpc_list_len += cs_len;
@@ -1724,14 +1725,16 @@ void gen8_patch_pwrup_reglist(struct adreno_device *adreno_dev)
 
 			if ((reglist[i].regs == gen8_ifpc_pwrup_reglist ||
 				reglist[i].regs == gen8_3_0_ifpc_pwrup_reglist ||
-				reglist[i].regs == gen8_2_0_ifpc_pwrup_reglist) &&
+				reglist[i].regs == gen8_2_0_ifpc_pwrup_reglist ||
+				reglist[i].regs == gen8_11_0_ifpc_pwrup_reglist) &&
 				(nc_overrides[j].list_type == 1)) {
 				*dest++ = nc_overrides[j].offset;
 				kgsl_regread(device, nc_overrides[j].offset, dest++);
 				lock->ifpc_list_len++;
 			} else if ((reglist[i].regs == gen8_pwrup_reglist ||
 				reglist[i].regs == gen8_3_0_pwrup_reglist ||
-				reglist[i].regs == gen8_2_0_pwrup_reglist) &&
+				reglist[i].regs == gen8_2_0_pwrup_reglist ||
+				reglist[i].regs == gen8_11_0_pwrup_reglist) &&
 				(nc_overrides[j].list_type == 2)) {
 				*dest++ = nc_overrides[j].offset;
 				kgsl_regread(device, nc_overrides[j].offset, dest++);
@@ -3312,6 +3315,9 @@ int gen8_probe_common(struct platform_device *pdev,
 	device->pwrctrl.cx_cfg_gdsc_offset = GEN8_GPU_CC_CX_CFG_GDSCR;
 
 	device->pwrctrl.rt_bus_hint = gen8_core->rt_bus_hint;
+
+	if (adreno_is_gen8_11_x(adreno_dev))
+		device->pwrctrl.skip_cx_gdsc_wait = true;
 
 	device->cx_host_irq_num = kgsl_request_irq_optional(pdev,
 		"cx_host_irq", gen8_cx_host_irq_handler, device);

@@ -214,6 +214,8 @@ struct kgsl_functable {
 	bool (*is_first_boot_done)(struct kgsl_device *device);
 	/** @context_is_guilty: Check if the context is guilty for gpu fault */
 	bool (*context_is_guilty)(struct kgsl_context *context);
+	/** @is_reset_recovery: Check if the ADRENO device under goes reset recovery */
+	bool (*is_reset_recovery)(struct kgsl_device *device);
 };
 
 struct kgsl_ioctl {
@@ -422,6 +424,8 @@ struct kgsl_device {
 	bool fence_deadline_boost;
 	/** @deadline_worker: Worker thread to send missed deadline hint to GMU */
 	struct kthread_worker *deadline_worker;
+	/** @deadline_offset: Percentage offset applied to the deadline to boost gpu freq early */
+	u32 deadline_offset;
 	/** @prev_missed_deadline: previous deadline for the vsync */
 	ktime_t prev_missed_deadline;
 	/** @prev_deadline_ktime: Previous ktime of deadline boost sent */

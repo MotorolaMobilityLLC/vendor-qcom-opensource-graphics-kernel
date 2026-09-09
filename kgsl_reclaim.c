@@ -76,19 +76,6 @@ static void kgsl_memdesc_clear_unevictable(struct kgsl_process_private *process,
 		__folio_batch_release(&fbatch);
 	}
 }
-
-static int kgsl_read_mapping(struct kgsl_memdesc *memdesc, struct page **page, int i)
-{
-	struct folio *folio = shmem_read_folio_gfp(memdesc->shmem_filp->f_mapping,
-						   i, kgsl_gfp_mask(0));
-
-	if (!IS_ERR(folio)) {
-		*page = folio_page(folio, 0);
-		return 0;
-	}
-
-	return PTR_ERR(folio);
-}
 #else
 static void kgsl_memdesc_clear_unevictable(struct kgsl_process_private *process,
 		struct kgsl_memdesc *memdesc)
@@ -126,6 +113,7 @@ static void kgsl_memdesc_clear_unevictable(struct kgsl_process_private *process,
 		__pagevec_release(&pvec);
 	}
 }
+#endif
 
 static int kgsl_read_mapping(struct kgsl_memdesc *memdesc, struct page **page, int i)
 {
@@ -133,7 +121,6 @@ static int kgsl_read_mapping(struct kgsl_memdesc *memdesc, struct page **page, i
 					   i, kgsl_gfp_mask(0));
 	return PTR_ERR_OR_ZERO(*page);
 }
-#endif
 
 static int kgsl_memdesc_get_reclaimed_pages(struct kgsl_mem_entry *entry)
 {
@@ -371,6 +358,9 @@ static u32 kgsl_shmem_mem_entry_migrate(struct mm_struct *mm, struct kgsl_mem_en
 					pid_nr(entry->priv->pid), entry->id);
 		kill_pid(entry->priv->pid, SIGKILL, 1);
 	}
+
+	/* Clean up any unused pages on the shmem page list */
+	kgsl_memdesc_pagelist_cleanup(shmem_filp, memdesc);
 
 	atomic_add(memdesc->page_count, &entry->priv->migrated_page_count);
 	trace_kgsl_migrate_memdesc(entry);
@@ -722,7 +712,7 @@ kgsl_reclaim_shrink_scan_objects(struct shrinker *shrinker,
 
 	atomic_set(&kgsl_nr_to_reclaim, kgsl_nr_to_scan ?
 					kgsl_nr_to_scan : sc->nr_to_scan);
-	kgsl_schedule_work(&reclaim_work);
+	queue_work(kgsl_driver.lockless_workqueue, &reclaim_work);
 
 	return atomic_read(&kgsl_nr_to_reclaim);
 }
